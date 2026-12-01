@@ -30,16 +30,16 @@ public final class JoeBroAPI: @unchecked Sendable {
         let config = URLSessionConfiguration.default
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
         config.urlCache = nil
-        config.timeoutIntervalForRequest = 30
-        config.timeoutIntervalForResource = 120
+        config.timeoutIntervalForRequest = 120
+        config.timeoutIntervalForResource = 300
         config.httpMaximumConnectionsPerHost = 12
         DemoMode.install(config)
         self.session = URLSession(configuration: config)
         let streaming = URLSessionConfiguration.default
         streaming.requestCachePolicy = .reloadIgnoringLocalCacheData
         streaming.urlCache = nil
-        streaming.timeoutIntervalForRequest = 120
-        streaming.timeoutIntervalForResource = 3600
+        streaming.timeoutIntervalForRequest = 300
+        streaming.timeoutIntervalForResource = 14400
         streaming.httpMaximumConnectionsPerHost = 4
         DemoMode.install(streaming)
         self.streamSession = URLSession(configuration: streaming)
@@ -255,7 +255,7 @@ public final class JoeBroAPI: @unchecked Sendable {
         return JBAgent(id: launched.id, title: launched.title, status: "queued")
     }
     public func stopAgent(id: String) async throws {
-        _ = try await send(OK.self, "api/agents/\(segment(id))", method: "DELETE")
+        _ = try await send(OK.self, "api/agents/\(segment(id))/cancel")
     }
     public func calendarStatus() async throws -> JBCalendarStatus {
         try await fetch(JBCalendarStatus.self, "api/calendar/status")
@@ -472,14 +472,13 @@ public final class JoeBroAPI: @unchecked Sendable {
                     var req = try request("api/chat_stream", method: "POST")
                     req.setValue("application/x-www-form-urlencoded; charset=utf-8", forHTTPHeaderField: "Content-Type")
                     var fields: [String: String] = ["message": turn.message, "session": turn.sessionID,
-                                                    "mode": turn.mode, "permission_mode": turn.permissionMode,
-                                                    "max_tokens": "8192"]
+                                                    "mode": turn.mode, "permission_mode": turn.permissionMode]
                     if turn.orchestrator { fields["orchestrator"] = "true" }
                     if turn.askPermission { fields["ask_permission"] = "true" }
                     if let value = turn.model { fields["model"] = value }
                     if let value = turn.endpointID { fields["endpoint_id"] = value }
                     if let value = turn.endpointURL { fields["endpoint_url"] = value }
-                    if let value = turn.thinking { fields["thinking"] = value ? "true" : "false" }
+                    if let value = turn.thinking, !value { fields["thinking"] = "false" }
                     if turn.useWeb { fields[turn.mode == "agent" ? "allow_web_search" : "use_web"] = "true" }
                     if turn.mode == "agent" && turn.allowBash { fields["allow_bash"] = "true" }
                     if !turn.attachmentIDs.isEmpty {

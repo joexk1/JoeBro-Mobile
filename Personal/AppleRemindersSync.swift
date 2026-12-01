@@ -25,6 +25,8 @@ final class AppleRemindersSync {
     private var lastConnection = Date.distantPast
     private var eventStore: EKEventStore?
     private var syncing = false
+    private var isApplyingServerOps = false
+    private var lastSnapshotHash = ""
     private var dirty = true
     private var lastFullSync = Date.distantPast
     private var eventObserver: NSObjectProtocol?
@@ -189,6 +191,7 @@ final class AppleRemindersSync {
         await sync(force: true)
     }
     private func changed() {
+        guard !isApplyingServerOps else { return }
         dirty = true
         changeTask?.cancel()
         changeTask = Task {
@@ -239,12 +242,14 @@ final class AppleRemindersSync {
             let jobs = try await api.fetch(Operations.self, "/api/reminders/operations",
                                            query: [URLQueryItem(name: "device_id", value: deviceID)])
             if !jobs.operations.isEmpty {
+                isApplyingServerOps = true
+                defer { isApplyingServerOps = false }
                 var current = try await allReminders()
                 for operation in jobs.operations {
                     await apply(operation, current: current)
                     current = try await allReminders()
                 }
-                try await publish(current, api: api)
+                try await publish(current, api: api, force: true)
                 dirty = false
                 lastFullSync = Date()
             }
@@ -256,7 +261,7 @@ final class AppleRemindersSync {
         }
     }
 
-    private func publish(_ reminders: [EKReminder], api: JoeBroAPI) async throws {
+    private func publish(_ reminders: [EKReminder], api: JoeBroAPI, force: Bool = false) async throws {
         let calendars = nativeLists()
         lists = calendars.compactMap { x in
             guard let id = x["id"] as? String, let title = x["title"] as? String else { return nil }
@@ -268,15 +273,23 @@ final class AppleRemindersSync {
             ["id": key, "status": value.state, "error": value.error ?? "",
              "result": ["id": value.nativeID ?? ""]]
         }
+        let defaultCalID = selectedDefaultCalendar()?.calendarIdentifier ?? ""
+        let sigData = (try? JSONSerialization.data(withJSONObject: ["d": defaultCalID, "l": calendars, "r": rows], options: [.sortedKeys])) ?? Data()
+        let snapHash = SHA256.hash(data: sigData).map { String(format: "%02x", $0) }.joined()
+        if !force && acks.isEmpty && snapHash == lastSnapshotHash && Date().timeIntervalSince(lastFullSync) < 900 {
+            reminderCount = reminders.filter { !$0.isCompleted }.count
+            return
+        }
         let defaults = UserDefaults.standard
         let sequence = defaults.integer(forKey: "appleRemindersSnapshotSequence") + 1
         defaults.set(sequence, forKey: "appleRemindersSnapshotSequence")
         let response: SyncResponse = try await api.send(SyncResponse.self, "/api/reminders/sync", json: [
             "device_id": deviceID, "sequence": sequence, "complete_snapshot": true,
             "lists": calendars, "reminders": rows, "acks": acks,
-            "default_list_id": selectedDefaultCalendar()?.calendarIdentifier ?? ""
+            "default_list_id": defaultCalID
         ])
         guard response.ok else { throw SyncError.message("A newer reminder sync is already saved. Tap Sync now.") }
+        lastSnapshotHash = snapHash
         var saved = journal
         for key in pending.keys { saved[key]?.acknowledged = true }
         let old = saved.filter { $0.value.acknowledged }.sorted { $0.value.started > $1.value.started }.dropFirst(200)

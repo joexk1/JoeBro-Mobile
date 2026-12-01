@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.7.0 — 2026-12-01
+
+### Fixed & Improved
+
+- Increased network timeouts and hardened retry handling for long-running agent and tool requests.
+- Reduced background polling overhead in the Agents tab and chat views.
+- Improved Apple Reminders sync reliability and error handling.
+
 ## 1.6.0 — 2026-11-22
 
 - Refreshed the chats, agents, workspace, and settings screens with the new JoeBro appearance.

@@ -622,7 +622,8 @@ struct AgentDetailView: View {
             }
             loading = false
             guard current.isLive || (current.kind == .coding && current.status != "ended") else { break }
-            try? await Task.sleep(for: .seconds(current.kind == .coding ? 2.5 : 5))
+            let delay: Double = current.kind == .coding ? (current.isLive ? 2.5 : 10.0) : 5.0
+            try? await Task.sleep(for: .seconds(delay))
         }
     }
 

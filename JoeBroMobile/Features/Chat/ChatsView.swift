@@ -128,13 +128,17 @@ struct ChatLine: Identifiable, Codable {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("JoeBro/main-agent.json")
     }
+    private static let snapshotQueue = DispatchQueue(label: "app.joebro.snapshot", qos: .utility)
     private func saveSnapshot() {
+        guard !DemoMode.active else { return }
         let snapshot = ChatSnapshot(sessions: sessions, selectedID: selectedSessionID, lines: lines,
                                     documentsBySession: documentsBySession, savedAt: .now)
-        guard !DemoMode.active, let data = try? JSONEncoder().encode(snapshot) else { return }
         let url = isMainJoeBro ? Self.mainCacheURL : Self.cacheURL
-        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try? data.write(to: url, options: [.atomic, .completeFileProtectionUnlessOpen])
+        Self.snapshotQueue.async {
+            guard let data = try? JSONEncoder().encode(snapshot) else { return }
+            try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try? data.write(to: url, options: [.atomic, .completeFileProtectionUnlessOpen])
+        }
     }
     var selectedSession: JBSession? { sessions.first { $0.id == selectedSessionID } }
     var selectedModel: JBModelChoice? { models.first { $0.id == selectedModelID } }
