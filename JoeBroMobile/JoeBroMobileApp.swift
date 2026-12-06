@@ -606,16 +606,35 @@ struct MobileNotificationInbox: View {
 }
 
 
-/// Parses the backend's ISO timestamps (with or without fractional seconds / Z).
+private enum JBDateParsers {
+    static let lock = NSLock()
+    static let isoFrac: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f
+    }()
+    static let isoPlain: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime]
+        return f
+    }()
+    static let fallbacks: [DateFormatter] = ["yyyy-MM-dd'T'HH:mm:ss.SSSSSS", "yyyy-MM-dd'T'HH:mm:ss", "yyyy-MM-dd HH:mm:ss"].map { fmt in
+        let g = DateFormatter()
+        g.locale = Locale(identifier: "en_US_POSIX")
+        g.timeZone = TimeZone(identifier: "UTC")
+        g.dateFormat = fmt
+        return g
+    }
+}
+
+/// Parses the backend's ISO timestamps (with or without fractional seconds / Z) using cached formatters.
 func jbParseISO(_ s: String) -> Date? {
-    let f = ISO8601DateFormatter()
-    f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-    if let d = f.date(from: s) { return d }
-    f.formatOptions = [.withInternetDateTime]
-    if let d = f.date(from: s) { return d }
-    let g = DateFormatter(); g.locale = Locale(identifier: "en_US_POSIX"); g.timeZone = TimeZone(identifier: "UTC")
-    for fmt in ["yyyy-MM-dd'T'HH:mm:ss.SSSSSS", "yyyy-MM-dd'T'HH:mm:ss", "yyyy-MM-dd HH:mm:ss"] {
-        g.dateFormat = fmt; if let d = g.date(from: s) { return d }
+    JBDateParsers.lock.lock()
+    defer { JBDateParsers.lock.unlock() }
+    if let d = JBDateParsers.isoFrac.date(from: s) { return d }
+    if let d = JBDateParsers.isoPlain.date(from: s) { return d }
+    for g in JBDateParsers.fallbacks {
+        if let d = g.date(from: s) { return d }
     }
     return nil
 }

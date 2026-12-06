@@ -178,21 +178,25 @@ struct RootView: View {
             }
         }
         .task(id: activityPollKey) {
-            guard scenePhase == .active else { return }
-            let activities = JoeBroActivityController()
-            while !Task.isCancelled {
-                // Keep the island in sync even when the Agents tab is not open.
-                // This GET does not start an agent or use model tokens.
-                if let snap = try? await runtime.api.agentSnapshot() {
-                    if activityUpdate == nil {
-                        activityUpdate = Task {
-                            await activities.reconcileAgents(snap.agents, activeTurns: snap.activeTurns)
-                            activityUpdate = nil
-                        }
+            await pollActivities()
+        }
+    }
+
+    private func pollActivities() async {
+        guard scenePhase == .active else { return }
+        let activities = JoeBroActivityController()
+        while !Task.isCancelled {
+            var hasLive = false
+            if let snap = try? await runtime.api.agentSnapshot() {
+                hasLive = !(snap.activeTurns ?? []).isEmpty || snap.agents.contains { $0.isLive }
+                if activityUpdate == nil {
+                    activityUpdate = Task {
+                        await activities.reconcileAgents(snap.agents, activeTurns: snap.activeTurns)
+                        activityUpdate = nil
                     }
                 }
-                try? await Task.sleep(for: .seconds(5))
             }
+            try? await Task.sleep(for: .seconds(hasLive ? 5 : 20))
         }
     }
 

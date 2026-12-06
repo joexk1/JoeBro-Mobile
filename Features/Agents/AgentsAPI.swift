@@ -231,7 +231,7 @@ public struct JBAgentRecord: Decodable, Identifiable, Sendable, Hashable {
         return ""
     }
     public var isSessionOnly: Bool { id.hasPrefix("session:") }
-    public var isLive: Bool { live == true || ["running", "queued", "working", "waiting"].contains(status ?? "") }
+    public var isLive: Bool { live == true || ["running", "queued", "working", "waiting", "needs_approval"].contains(status ?? "") }
     public var failed: Bool { ["error", "failed"].contains(status ?? "") }
 }
 

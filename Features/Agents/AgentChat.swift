@@ -1,3 +1,4 @@
+import PhotosUI
 import SwiftUI
 
 // Coding agents as chats on the phone: transcript, approvals, composer.
@@ -42,10 +43,19 @@ extension JoeBroAPI {
         return try await send(AnswerResult.self, "api/coding-agents/\(segment(id))/answer", json: body).prompt
     }
 
-    func codingScreen(id: String, lines: Int = 40) async throws -> String {
+    func codingScreen(id: String, lines: Int = 60) async throws -> String {
         let r = try await fetch(ScreenResult.self, "api/coding-agents/\(segment(id))/screen",
                                 query: [URLQueryItem(name: "lines", value: "\(lines)")])
         return r.screen ?? r.lines?.joined(separator: "\n") ?? ""
+    }
+
+    func codingKeys(id: String, keys: String) async throws {
+        _ = try await send(OK.self, "api/coding-agents/\(segment(id))/keys", json: ["keys": keys])
+    }
+
+    private struct EndResult: Decodable { let detail: String? }
+    func codingEnd(id: String) async throws -> String {
+        try await send(EndResult.self, "api/coding-agents/\(segment(id))/end", json: [:]).detail ?? "Session ended"
     }
 }
 
@@ -177,19 +187,32 @@ struct AgentChatThread: View {
     @State private var pickedModel: String?
     @State private var customModelOpen = false
     @State private var customModelText = ""
+    @State private var photoItem: PhotosPickerItem?
+    @State private var uploadingPhoto = false
+    @State private var attachedFiles: [String] = []
     @FocusState private var focused: Bool
 
     private var messages: [JBAgentMessage] { agent.messages ?? [] }
     private var waiting: Bool { agent.status == "waiting" }
 
-    private enum Item { case message(JBAgentMessage), tools([String]) }
-    /// Consecutive tool lines fold into one row (same as the Mac).
-    private var items: [Item] {
-        var out: [Item] = []
-        for m in messages {
+    private struct ThreadItem: Identifiable {
+        let id: String
+        let payload: Payload
+        enum Payload { case message(JBAgentMessage), tools([String]) }
+    }
+    /// Consecutive tool lines fold into one row (same as the Mac) with stable IDs.
+    private var items: [ThreadItem] {
+        var out: [ThreadItem] = []
+        for (idx, m) in messages.enumerated() {
             if !["user", "assistant", "approval", "notice", "event"].contains(m.role) {
-                if case .tools(let l) = out.last { out[out.count - 1] = .tools(l + [m.content]) } else { out.append(.tools([m.content])) }
-            } else { out.append(.message(m)) }
+                if let last = out.last, case .tools(let l) = last.payload {
+                    out[out.count - 1] = ThreadItem(id: last.id, payload: .tools(l + [m.content]))
+                } else {
+                    out.append(ThreadItem(id: "t-\(idx)-\(m.content.prefix(24))", payload: .tools([m.content])))
+                }
+            } else {
+                out.append(ThreadItem(id: "m-\(idx)-\(m.role)-\(m.content.prefix(24))", payload: .message(m)))
+            }
         }
         return out
     }
@@ -199,12 +222,13 @@ struct AgentChatThread: View {
     var body: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
+                LazyVStack(alignment: .leading, spacing: 14) {
                     header
-                    ForEach(Array(items.enumerated()), id: \.offset) { i, item in
-                        switch item {
-                        case .message(let m): bubble(m, last: i == items.count - 1)
-                        case .tools(let lines): AgentToolGroup(lines: lines, running: working && i == items.count - 1)
+                    let list = items
+                    ForEach(Array(list.enumerated()), id: \.element.id) { i, item in
+                        switch item.payload {
+                        case .message(let m): bubble(m, last: i == list.count - 1)
+                        case .tools(let lines): AgentToolGroup(lines: lines, running: working && i == list.count - 1)
                         }
                     }
                     ForEach(Array(echoes.enumerated()).filter { e in !messages.contains { $0.role == "user" && sameMessage($0.content, e.element.text) } },
@@ -212,9 +236,33 @@ struct AgentChatThread: View {
                     if working { HStack(spacing: 6) { JBSpinner(); JBStreamCursor() } }
                     if waiting && !messages.contains(where: { $0.role == "approval" }) { approvalCard("needs your approval") }
                     if showScreen {
-                        Text(screen.isEmpty ? " " : screen)
-                            .font(.jbMono(10.5)).foregroundStyle(JB.ink2).textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading).jbCard(padding: 12)
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack(spacing: 8) {
+                                Image(systemName: "terminal").font(.jb(11)).foregroundStyle(JB.accent)
+                                Text("Live Terminal").font(.jb(12, .semibold)).foregroundStyle(JB.ink2)
+                                Spacer()
+                                ScrollView(.horizontal, showsIndicators: false) {
+                                    HStack(spacing: 4) {
+                                        ForEach([("Esc", "escape"), ("Ctrl+C", "ctrl+c"), ("Tab", "tab"), ("⇧Tab", "shift+tab"), ("↑", "up"), ("↓", "down"), ("Enter", "enter")], id: \.1) { label, key in
+                                            Button(label) {
+                                                Task {
+                                                    try? await api.codingKeys(id: agent.id, keys: key)
+                                                    try? await Task.sleep(for: .milliseconds(250))
+                                                    screen = (try? await api.codingScreen(id: agent.id, lines: 80)) ?? screen
+                                                }
+                                            }
+                                            .font(.jbMono(10.5))
+                                            .buttonStyle(.bordered)
+                                            .controlSize(.mini)
+                                        }
+                                    }
+                                }
+                            }
+                            Text(screen.isEmpty ? "Waiting for terminal output…" : screen)
+                                .font(.jbMono(10.5)).foregroundStyle(JB.ink2).textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .jbCard(padding: 12)
                     }
                     Color.clear.frame(height: 1).id("end")
                 }
@@ -223,15 +271,17 @@ struct AgentChatThread: View {
             .scrollIndicators(.hidden)
             .scrollDismissesKeyboard(.interactively)
             .onChange(of: messages.count + echoes.count) { _, _ in
+                echoes.removeAll { e in messages.contains { $0.role == "user" && sameMessage($0.content, e.text) } }
                 withAnimation(JB.smooth) { proxy.scrollTo("end", anchor: .bottom) }
             }
+            .onChange(of: agent.model) { _, _ in pickedModel = nil }
         }
         .safeAreaInset(edge: .bottom, spacing: 0) { if canSend { composer } }
-        .task(id: showScreen) {
+        .task(id: "\(showScreen)|\(agent.id)") {
             guard showScreen else { return }
             while !Task.isCancelled {
-                screen = (try? await api.codingScreen(id: agent.id)) ?? screen
-                try? await Task.sleep(for: .seconds(2))
+                screen = (try? await api.codingScreen(id: agent.id, lines: 80)) ?? screen
+                try? await Task.sleep(for: .seconds(1.5))
             }
         }
         .sensoryFeedback(.impact(weight: .light), trigger: sentTick)
@@ -293,7 +343,33 @@ struct AgentChatThread: View {
 
     private var composer: some View {
         VStack(alignment: .leading, spacing: 4) {
+            if !attachedFiles.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(attachedFiles, id: \.self) { path in
+                            HStack(spacing: 4) {
+                                Image(systemName: "photo").font(.jb(10)).foregroundStyle(JB.accent)
+                                Text((path as NSString).lastPathComponent).font(.jb(11)).foregroundStyle(JB.ink).lineLimit(1)
+                                Button { attachedFiles.removeAll { $0 == path } } label: {
+                                    Image(systemName: "xmark").font(.jb(9, .semibold)).foregroundStyle(JB.ink3)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            .padding(.horizontal, 8).padding(.vertical, 4)
+                            .background(JB.hover, in: Capsule())
+                        }
+                    }
+                }
+            }
             HStack(alignment: .bottom, spacing: 8) {
+                PhotosPicker(selection: $photoItem, matching: .images) {
+                    if uploadingPhoto {
+                        JBSpinner()
+                    } else {
+                        Image(systemName: "photo.badge.plus").foregroundStyle(JB.ink2)
+                    }
+                }
+                .frame(width: 34, height: 40)
                 TextField("Message agent", text: $draft, axis: .vertical)
                     .font(.jbBody).lineLimit(1...5)
                     .focused($focused)
@@ -310,11 +386,39 @@ struct AgentChatThread: View {
                 .buttonStyle(JBIconButtonStyle(size: 40))
                 .accessibilityLabel(voice.isRecording ? "Stop dictation" : "Dictate")
                 Button { voice.stop(); submit() } label: { Image(systemName: "arrow.up") }
-                    .buttonStyle(JBIconButtonStyle(size: 40, active: !draft.isEmpty))
-                    .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || sending)
+                    .buttonStyle(JBIconButtonStyle(size: 40, active: !draft.isEmpty || !attachedFiles.isEmpty))
+                    .disabled((draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && attachedFiles.isEmpty) || sending)
                     .accessibilityLabel("Send")
             }
-            if !agent.harness.isEmpty { modelMenu }
+            .onChange(of: photoItem) {
+                guard let item = photoItem else { return }
+                uploadingPhoto = true
+                Task {
+                    defer { uploadingPhoto = false; photoItem = nil }
+                    do {
+                        if let data = try await item.loadTransferable(type: Data.self) {
+                            let up = try await api.upload(data: data, filename: "photo-\(Int(Date().timeIntervalSince1970)).jpg", mimeType: "image/jpeg")
+                            let ref = up.name.isEmpty ? up.id : up.name
+                            if !ref.isEmpty { attachedFiles.append(ref) }
+                        }
+                    } catch {
+                        self.error = error.localizedDescription
+                    }
+                }
+            }
+            HStack(spacing: 8) {
+                if !agent.harness.isEmpty { modelMenu }
+                Spacer()
+                Button { showScreen.toggle() } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: showScreen ? "terminal.fill" : "terminal").font(.jb(11))
+                        Text(showScreen ? "Hide terminal" : "Terminal").font(.jb(11.5))
+                    }
+                    .foregroundStyle(showScreen ? JB.accent : JB.ink2)
+                    .padding(.horizontal, 8).padding(.vertical, 3)
+                }
+                .buttonStyle(.plain)
+            }
             if let error = error ?? voice.error { Text(error).font(.jb(11)).foregroundStyle(JB.danger) }
         }
         .alert("Switch model", isPresented: $customModelOpen) {
@@ -390,9 +494,15 @@ struct AgentChatThread: View {
     }
 
     private func submit() {
-        let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty, !sending else { return }
+        var text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let files = attachedFiles
+        guard (!text.isEmpty || !files.isEmpty), !sending else { return }
+        if !files.isEmpty {
+            let refs = files.map { "@\($0)" }.joined(separator: " ")
+            text = text.isEmpty ? refs : "\(text)\n\n\(refs)"
+        }
         draft = ""
+        attachedFiles = []
         Task { await send(text) }
     }
 

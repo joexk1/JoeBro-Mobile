@@ -508,6 +508,7 @@ struct AgentDetailView: View {
     @State private var loading = true
     @State private var error: String?
     @State private var confirmStop = false
+    @State private var showHandoff = false
     @State private var cancelNote: String?
     @State private var sessionMessages: [JBAgentMessage] = []
 
@@ -553,6 +554,29 @@ struct AgentDetailView: View {
                     Button("Stop", systemImage: "stop", role: .destructive) { confirmStop = true }
                 }
             }
+            if current.kind == .coding && current.status != "ended" {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Hand off", systemImage: "arrow.triangle.swap") { showHandoff = true }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("End", systemImage: "xmark.circle") {
+                        Task {
+                            do {
+                                _ = try await api.codingEnd(id: activeID)
+                                await reloadDetail()
+                            } catch { self.error = error.localizedDescription }
+                        }
+                    }
+                }
+            }
+        }
+        .sheet(isPresented: $showHandoff) {
+            let lastReply = (current.messages ?? []).last(where: { $0.role == "assistant" })?.content ?? ""
+            let snippet = lastReply.isEmpty ? "" : "\n\nLast context from \(current.displayTitle):\n\(String(lastReply.prefix(1200)))"
+            let prompt = "Continuing work from \(current.displayTitle) in \(current.cwd ?? "").\(snippet)\n\nNext steps: "
+            NewCodingAgentSheet(api: api, initialRepo: current.cwd ?? "", initialPrompt: prompt) {
+                Task { await reloadDetail() }
+            }
         }
         .task {
             await pollDetail()
@@ -565,13 +589,13 @@ struct AgentDetailView: View {
             Button("Ask to stop", role: .destructive) {
                 Task {
                     do {
-                        if let session = agent.sessionID, chatStore.workingSessions.contains(session) {
+                        if let session = current.sessionID, chatStore.workingSessions.contains(session) {
                             try await api.stopChatAgentSession(id: session)
                         } else {
                             try await api.cancelAgent(id: activeID)
                         }
                         cancelNote = "Stop requested"
-                        if !agent.isSessionOnly { full = try await api.agentDetail(id: activeID) }
+                        if !current.isSessionOnly { full = try await api.agentDetail(id: activeID) }
                     } catch { self.error = error.localizedDescription }
                 }
             }

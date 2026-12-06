@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.8.0 — 2026-12-06
+
+### Added
+
+- **Redesigned Coding Agent launcher & resume flow.** Unified New / Resume sheet with host and harness pickers, model selection, permission modes, optional git worktrees, remote folder browser, and one-tap session handoff.
+- **Live terminal screen & session controls.** View live PTY terminal output, send quick control keys (`Esc`, `Ctrl+C`, `Tab`, arrows, `Enter`), and cleanly end coding agent sessions directly from the Agents tab.
+
+### Fixed & Improved
+
+- Cached ISO8601 date formatters for smoother scrolling and lower CPU overhead in chat and agent lists.
+- Improved agent stop/cancel handling and Live Activity updates for active coding sessions.
+
 ## 1.7.0 — 2026-12-01
 
 ### Fixed & Improved

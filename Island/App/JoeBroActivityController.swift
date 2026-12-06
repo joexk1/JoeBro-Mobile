@@ -269,7 +269,13 @@ final class JoeBroActivityController {
               let plist = try? PropertyListSerialization.propertyList(
                 from: Data(text[start.lowerBound..<end.upperBound].utf8), format: nil) as? [String: Any],
               let ent = plist["Entitlements"] as? [String: Any],
-              let env = ent["aps-environment"] as? String else { return nil }
+              let env = ent["aps-environment"] as? String else {
+            #if DEBUG
+            return "development"
+            #else
+            return "production"
+            #endif
+        }
         return env
     }
 

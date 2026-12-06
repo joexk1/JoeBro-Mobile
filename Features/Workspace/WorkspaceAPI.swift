@@ -181,6 +181,10 @@ final class WorkspaceAPI: @unchecked Sendable {
         session = URLSession(configuration: config)
     }
 
+    deinit {
+        session.invalidateAndCancel()
+    }
+
     private func request(_ path: String, method: String = "GET",
                          json: [String: Any]? = nil, form: [String: String]? = nil) throws -> URLRequest {
         guard var url = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) else { throw JoeBroAPIError.invalidURL }

@@ -623,9 +623,20 @@ struct JBStatusDot: View {
                 }
             }
             .onAppear {
-                guard live, !reduceMotion else { return }
-                withAnimation(.easeOut(duration: 1.6).repeatForever(autoreverses: false)) { on = true }
+                updatePulse()
             }
+            .onChange(of: live) { _, _ in
+                updatePulse()
+            }
+    }
+
+    private func updatePulse() {
+        if live && !reduceMotion {
+            on = false
+            withAnimation(.easeOut(duration: 1.6).repeatForever(autoreverses: false)) { on = true }
+        } else {
+            withAnimation(.default) { on = false }
+        }
     }
 }
 
