@@ -63,16 +63,15 @@ final class JoeBroActivityController {
         }
         // Subagents nest under the run that spawned them instead of becoming runs. A run whose own turn
         // has ended stays on the Island while any of its subagents is still working.
-        let liveSubs = agents.filter { $0.kind == .subagent && $0.isLive }
+        let liveSubs = agents.filter { ($0.kind == .subagent || $0.parentID != nil) && $0.isLive }
         let busyParents = Set(liveSubs.compactMap(\.parentID))
         let live = Self.uniqueBySession(agents.filter {
-            $0.kind != .briefing && $0.kind != .subagent && !$0.isSessionOnly && ($0.isLive || busyParents.contains($0.id))
+            $0.kind != .briefing && $0.kind != .subagent && $0.parentID == nil && !$0.isSessionOnly && ($0.isLive || busyParents.contains($0.id))
         })
         let parents = Set(live.map(\.id))
-        Self.subagents = agents.filter { $0.kind == .subagent && ($0.parentID.map(parents.contains) ?? false) }
-        // A live subagent whose parent isn't listed at all still shows, as its own run.
-        let orphans = liveSubs.filter { !($0.parentID.map(parents.contains) ?? false) }
-        Self.agents = live + orphans
+        Self.subagents = agents.filter { ($0.kind == .subagent || $0.parentID != nil) && ($0.parentID.map(parents.contains) ?? false) }
+        // A subagent whose parent isn't listed is hidden, never promoted to a run.
+        Self.agents = live
         Self.lastLive = Dictionary(Self.agents.map { ($0.id, $0.displayTitle) }, uniquingKeysWith: { a, _ in a })
         await sync()
     }
@@ -124,11 +123,27 @@ final class JoeBroActivityController {
         }
     }
 
+    /// Guarantee strictly ONE summary Live Activity on the Lock Screen / Dynamic Island
+    /// (prevents stacking duplicate pills when agents stop and restart in the background).
+    static func deduplicateActivities(keeping preferredID: String? = nil) async -> Activity<JoeBroActivityAttributes>? {
+        let all = Activity<JoeBroActivityAttributes>.activities
+        let activeSummary = all.filter { $0.attributes.id == Self.summaryID && $0.activityState == .active }
+        let keep: Activity<JoeBroActivityAttributes>?
+        if let preferredID, let exact = activeSummary.first(where: { $0.id == preferredID }) {
+            keep = exact
+        } else {
+            // Keep the newest active summary activity (highest startedAt) and end every duplicate immediately.
+            keep = activeSummary.max(by: { $0.content.state.startedAt < $1.content.state.startedAt })
+        }
+        for activity in all where activity.id != keep?.id {
+            await activity.end(nil, dismissalPolicy: .immediate)
+        }
+        return keep
+    }
+
     private func sync() async {
         let chats = Self.chatOrder.compactMap { id in Self.chatTurns[id].map { (id, $0) } }
-        var current = Activity<JoeBroActivityAttributes>.activities.first {
-            $0.attributes.id == Self.summaryID && $0.activityState == .active
-        }
+        var current = await Self.deduplicateActivities()
         // The header scene is part of the activity's static attributes, so a new
         // choice needs a fresh activity.
         let scene = UserDefaults.standard.string(forKey: "backgroundAnimation") ?? "off"
@@ -229,10 +244,14 @@ final class JoeBroActivityController {
                     }
                 }
             }
-            // Activities started by a push never pass through sync(): watch them too.
+            // Activities started by a push never pass through sync(): watch them and deduplicate immediately.
+            _ = await deduplicateActivities()
             for activity in Activity<JoeBroActivityAttributes>.activities { observePushToken(activity) }
             Task { @MainActor in
-                for await activity in Activity<JoeBroActivityAttributes>.activityUpdates { observePushToken(activity) }
+                for await activity in Activity<JoeBroActivityAttributes>.activityUpdates {
+                    _ = await deduplicateActivities(keeping: activity.id)
+                    observePushToken(activity)
+                }
             }
         }
     }

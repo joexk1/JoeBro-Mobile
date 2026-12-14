@@ -83,15 +83,16 @@ extension View {
     /// Replace the system navigation bar on a tab root with JBTopBar (+ optional search).
     func jbTopBar(_ title: String, search: Binding<String>? = nil, searchPrompt: String = "Search",
                   onAdd: (() -> Void)? = nil, addLabel: String = "New", onSettings: @escaping () -> Void) -> some View {
-        self
-            .toolbar(.hidden, for: .navigationBar)
-            .safeAreaInset(edge: .top, spacing: 0) {
-                VStack(spacing: 8) {
-                    JBTopBar(title: title, onAdd: onAdd, addLabel: addLabel, onSettings: onSettings)
-                    if let search { JBSearchField(text: search, prompt: searchPrompt) }
-                }
-                .padding(.bottom, 8)
+        VStack(spacing: 0) {
+            VStack(spacing: 8) {
+                JBTopBar(title: title, onAdd: onAdd, addLabel: addLabel, onSettings: onSettings)
+                if let search { JBSearchField(text: search, prompt: searchPrompt) }
             }
+            .padding(.bottom, 8)
+
+            self.clipped()
+        }
+        .toolbar(.hidden, for: .navigationBar)
     }
 }
 
@@ -99,8 +100,6 @@ extension View {
 /// JoeBro's tab bar: a flat panel with a hairline, Geist labels, accent on the selected tab.
 struct JBTabBar: View {
     struct Item { var title: String; var glyph: JBGlyph? = nil; var symbol: String? = nil }
-    /// Height above the home indicator; tab screens reserve this much at the bottom.
-    static let height: CGFloat = 56
     @Binding var selection: Int
     let items: [Item]
 

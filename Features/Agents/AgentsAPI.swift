@@ -87,6 +87,37 @@ public struct JBCodingModel: Decodable, Sendable, Hashable, Identifiable {
     }
 }
 
+public struct JBAgentContext: Decodable, Sendable, Hashable {
+    let used: Int?
+    let window: Int?
+}
+
+public struct JBUsageWindow: Decodable, Sendable, Hashable {
+    let used: Double?
+    let resets: Double?
+    enum CodingKeys: String, CodingKey { case used, resets }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let r = try? c.decode(Double.self, forKey: .resets)
+        // A window whose reset time has passed has rolled over: nothing used yet, next reset unknown.
+        let past = r.map { $0 < Date().timeIntervalSince1970 } ?? false
+        used = past ? 0 : (try? c.decode(Double.self, forKey: .used))
+        resets = past ? nil : r
+    }
+}
+
+/// A message the backend holds for a busy coding agent; `id` is the message id the app sent it with.
+public struct JBQueuedMessage: Decodable, Sendable, Hashable {
+    public let id: String
+    public let text: String
+    public let images: Int
+}
+
+public struct JBPermissionMode: Decodable, Sendable, Hashable, Identifiable {
+    public let id: String
+    let label: String
+}
+
 public struct JBAgentRecord: Decodable, Identifiable, Sendable, Hashable {
     public let id: String
     public let kind: JBAgentKind?
@@ -95,10 +126,31 @@ public struct JBAgentRecord: Decodable, Identifiable, Sendable, Hashable {
     public let live: Bool?
     public let open: Bool?      // coding: still a conversation in its terminal (the backend's one rule)
     public let source: String?  // coding: claude | codex | opencode | agy
+    public var hostUp: Bool? = nil
     public let host: String?    // coding: linked computer slug
     public let cwd: String?     // coding: working folder
+    public let pinned: Bool?
+    public var unread: Bool?
     public let model: String?
     public let availableModels: [JBCodingModel]?
+    public var sidebarKept: Bool? = nil
+    public var structured: Bool? = nil
+    public var queued: [JBQueuedMessage]? = nil   // coding: messages the backend holds for the busy agent (T3 queue)
+    public var messagesTotal: Int? = nil          // coding: full thread length when only the tail was sent
+    public var effort: String? = nil
+    public var effortOptions: [String]? = nil
+    public var permission: String? = nil
+    public var permissionModes: [JBPermissionMode]? = nil
+    public var context: JBAgentContext? = nil
+    public var limits: [String: JBUsageWindow]? = nil
+    public var limited: Bool? = nil
+    public var lastWork: String? = nil
+    public var pinOrder: Double? = nil
+    public var providerSessionID: String? = nil
+    public var slashCommands: [String]? = nil
+    public var taskTitle: String? = nil       // what the session is about (harness title, else the first thing asked)
+    public var folder: String? = nil
+    public var claudeProfile: String? = nil
     public let progress: String?
     public let result: String?
     public let error: String?
@@ -123,6 +175,7 @@ public struct JBAgentRecord: Decodable, Identifiable, Sendable, Hashable {
         title = session.name
         status = "idle"; live = nil; open = nil
         source = nil; host = nil; cwd = nil
+        pinned = nil; unread = nil
         model = session.model
         availableModels = nil
         progress = nil
@@ -147,7 +200,8 @@ public struct JBAgentRecord: Decodable, Identifiable, Sendable, Hashable {
         kind = original.kind
         title = original.title
         status = localStatus; live = nil; open = original.open
-        source = original.source; host = original.host; cwd = original.cwd
+        source = original.source; host = original.host; hostUp = original.hostUp; cwd = original.cwd
+        pinned = original.pinned; unread = original.unread
         model = original.model
         availableModels = original.availableModels
         progress = localStatus == "running" ? "Working in Chats" : original.progress
@@ -165,11 +219,36 @@ public struct JBAgentRecord: Decodable, Identifiable, Sendable, Hashable {
         cancelRequested = original.cancelRequested
         messages = original.messages
         prompt = original.prompt
+        sidebarKept = original.sidebarKept
+        structured = original.structured
+        queued = original.queued
+        messagesTotal = original.messagesTotal
+        effort = original.effort
+        effortOptions = original.effortOptions
+        permission = original.permission
+        permissionModes = original.permissionModes
+        context = original.context
+        limits = original.limits
+        limited = original.limited
+        lastWork = original.lastWork
+        pinOrder = original.pinOrder
+        providerSessionID = original.providerSessionID
+        slashCommands = original.slashCommands
+        taskTitle = original.taskTitle
+        folder = original.folder
+        claudeProfile = original.claudeProfile
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, kind, title, status, live, open, source, host, cwd, model, progress, result, error, messages, prompt
+        case hostUp = "host_up"
+        case id, kind, title, status, live, open, source, host, cwd, pinned, unread, model, progress, result, error, messages, prompt
         case availableModels = "available_models"
+        case structured, queued, effort, permission, context, limits, messagesTotal = "messages_total"
+        case effortOptions = "effort_options", sidebarKept = "sidebar_kept"
+        case permissionModes = "permission_modes"
+        case limited, lastWork = "last_work", pinOrder = "pin_order"
+        case providerSessionID = "provider_session_id", slashCommands = "slash_commands"
+        case taskTitle = "task_title", folder, claudeProfile = "claude_profile"
         case parentID = "parent_id", sessionID = "session_id", createdAt = "created_at", startedAt = "started_at", finishedAt = "finished_at"
         case resultChars = "result_chars", resultTruncated = "result_truncated", cancelRequested = "cancel_requested"
         case sourceCount = "source_count", sources
@@ -186,7 +265,10 @@ public struct JBAgentRecord: Decodable, Identifiable, Sendable, Hashable {
         open = try? box.decode(Bool.self, forKey: .open)
         source = try? box.decode(String.self, forKey: .source)
         host = try? box.decode(String.self, forKey: .host)
+        hostUp = try? box.decode(Bool.self, forKey: .hostUp)
         cwd = try? box.decode(String.self, forKey: .cwd)
+        pinned = try? box.decode(Bool.self, forKey: .pinned)
+        unread = try? box.decode(Bool.self, forKey: .unread)
         model = try? box.decode(String.self, forKey: .model)
         availableModels = try? box.decode([JBCodingModel].self, forKey: .availableModels)
         progress = try? box.decode(String.self, forKey: .progress)
@@ -206,6 +288,78 @@ public struct JBAgentRecord: Decodable, Identifiable, Sendable, Hashable {
         cancelRequested = try? box.decode(Bool.self, forKey: .cancelRequested)
         messages = try? box.decode([JBAgentMessage].self, forKey: .messages)
         prompt = try? box.decode(JBAgentPrompt.self, forKey: .prompt)
+        sidebarKept = try? box.decode(Bool.self, forKey: .sidebarKept)
+        structured = try? box.decode(Bool.self, forKey: .structured)
+        queued = try? box.decode([JBQueuedMessage].self, forKey: .queued)
+        messagesTotal = try? box.decode(Int.self, forKey: .messagesTotal)
+        effort = try? box.decode(String.self, forKey: .effort)
+        effortOptions = try? box.decode([String].self, forKey: .effortOptions)
+        permission = try? box.decode(String.self, forKey: .permission)
+        permissionModes = try? box.decode([JBPermissionMode].self, forKey: .permissionModes)
+        context = try? box.decode(JBAgentContext.self, forKey: .context)
+        limits = try? box.decode([String: JBUsageWindow].self, forKey: .limits)
+        limited = try? box.decode(Bool.self, forKey: .limited)
+        lastWork = (try? box.decode(String.self, forKey: .lastWork))
+            ?? (try? box.decode(Double.self, forKey: .lastWork)).map { String(format: "%015.3f", $0) }
+        pinOrder = try? box.decode(Double.self, forKey: .pinOrder)
+        providerSessionID = try? box.decode(String.self, forKey: .providerSessionID)
+        slashCommands = try? box.decode([String].self, forKey: .slashCommands)
+        taskTitle = try? box.decode(String.self, forKey: .taskTitle)
+        folder = try? box.decode(String.self, forKey: .folder)
+        claudeProfile = try? box.decode(String.self, forKey: .claudeProfile)
+    }
+
+    /// Stopped by a usage limit or an error (the harness's own words in `progress`): never a done tick.
+    public var isLimited: Bool {
+        !isLive && (limited == true || status == "limited" || (progress ?? "").hasPrefix("⚠"))
+    }
+    /// What it's doing right now: last tool call, the question it waits on, or how it ended.
+    public var activity: String {
+        var p = (progress ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if p.hasPrefix("Needs you — ") { p = String(p.dropFirst("Needs you — ".count)) }
+        if p.hasPrefix("⚠ ") { p = String(p.dropFirst(2)) }
+        if status == "waiting" { return p.isEmpty ? "Waiting for you" : p }
+        if isLive { return p.isEmpty || p == host ? "Thinking…" : jbPrettyTool(p) }
+        if isLimited { return Self.friendlyError(p) }
+        // Not working: where it is (quiet metadata, like a mail list), not its last raw line.
+        var meta = [folder ?? URL(fileURLWithPath: cwd ?? "").lastPathComponent]
+        if Flavor.isPersonal, let pr = claudeProfile, !pr.isEmpty { meta.append(pr.capitalized) }
+        let m = meta.filter { !$0.isEmpty && $0 != "/" }.joined(separator: " · ")
+        return m.isEmpty ? (p.isEmpty ? "Done" : p) : m
+    }
+
+    /// The project it works in (its folder): rows are grouped under it, so rows don't repeat it.
+    public var project: String {
+        let f = folder ?? URL(fileURLWithPath: cwd ?? "").lastPathComponent
+        return f.isEmpty || f == "/" ? "Other" : f
+    }
+    /// Only something worth reading under the title: what it's doing, what it needs, or a recent stop.
+    public var detailLine: String? {
+        if status == "waiting" || isLive { return activity }
+        if isLimited { return activity }
+        return nil
+    }
+
+    /// Harness errors in plain words.
+    static func friendlyError(_ s: String) -> String {
+        let l = s.lowercased()
+        if ["rate_limit", "rate limit", "usage limit", "usage_limit", "hit your", "quota"].contains(where: l.contains) { return "Usage limit reached" }
+        if l.contains("timed out") { return "Timed out" }
+        if ["sign in", "signed in", "log in", "logged in", "login", "not authenticated"].contains(where: l.contains) { return "Needs signing in" }
+        if l.contains("still open in another codex") { return "Open in a terminal" }
+        // Its last line was a message or a reply, not an error: say only that it stopped.
+        return s.isEmpty || s.hasPrefix("›") || s.hasPrefix("✓") ? "Stopped" : s
+    }
+
+    /// "now", "4m", "2h", "3d", or a date: when it last did anything.
+    public var lastWorkAgo: String {
+        guard let t = Double(lastWork ?? ""), t > 0 else { return "" }
+        let s = Date().timeIntervalSince1970 - t
+        if s < 60 { return "now" }
+        if s < 3600 { return "\(Int(s / 60))m" }
+        if s < 86400 { return "\(Int(s / 3600))h" }
+        if s < 7 * 86400 { return "\(Int(s / 86400))d" }
+        return Date(timeIntervalSince1970: t).formatted(.dateTime.day().month(.abbreviated))
     }
 
     /// "Active" on the Agents page: running, or a coding agent still open in its terminal,
@@ -231,7 +385,11 @@ public struct JBAgentRecord: Decodable, Identifiable, Sendable, Hashable {
         return ""
     }
     public var isSessionOnly: Bool { id.hasPrefix("session:") }
-    public var isLive: Bool { live == true || ["running", "queued", "working", "waiting", "needs_approval"].contains(status ?? "") }
+    public var isLive: Bool {
+        guard hostUp != false, limited != true,
+              !["limited", "done", "ended", "idle", "failed", "stale", "cancelled", "completed"].contains(status ?? "") else { return false }
+        return live ?? ["running", "queued", "working", "waiting", "needs_approval"].contains(status ?? "")
+    }
     public var failed: Bool { ["error", "failed"].contains(status ?? "") }
 }
 
@@ -239,6 +397,9 @@ public struct JBAgentMessage: Decodable, Sendable, Hashable {
     public let role: String
     public let content: String
     public let createdAt: String?
+    public var messageID: String? = nil
+    public var tool: [String: String]? = nil
+    public var images: [String]? = nil
 
     public init(role: String, content: String, createdAt: String? = nil) {
         self.role = role
@@ -247,8 +408,32 @@ public struct JBAgentMessage: Decodable, Sendable, Hashable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case role, content
+        case role, content, tool, images
+        case messageID = "message_id"
         case createdAt = "created_at"
+    }
+
+    /// Lenient: a tool field that isn't a string (a number, a list) must not drop the whole transcript.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        role = (try? c.decode(String.self, forKey: .role)) ?? ""
+        content = (try? c.decode(String.self, forKey: .content)) ?? ""
+        createdAt = try? c.decode(String.self, forKey: .createdAt)
+        messageID = try? c.decode(String.self, forKey: .messageID)
+        images = try? c.decode([String].self, forKey: .images)
+        if let raw = try? c.decode([String: JBJSON].self, forKey: .tool) {
+            var out: [String: String] = [:]
+            for (k, v) in raw {
+                switch v {
+                case .string(let s): out[k] = s
+                case .number(let n): out[k] = n == n.rounded() ? String(Int(n)) : String(n)
+                case .bool(let b): out[k] = b ? "true" : "false"
+                case .array(let a): out[k] = a.compactMap(\.stringValue).joined(separator: "\n")
+                default: break
+                }
+            }
+            tool = out
+        }
     }
 }
 
@@ -290,9 +475,12 @@ extension JoeBroAPI {
         _ = try await send(OK.self, "api/agents/\(segment(id))/cancel")
     }
 
-    /// Cancels an ordinary chat turn, which has no agent registry run ID.
-    public func stopChatAgentSession(id: String) async throws {
-        _ = try await send(OK.self, "api/chat/stop/\(segment(id))")
+    public func codingPin(id: String, pinned: Bool) async throws {
+        _ = try await send(OK.self, "api/coding-agents/\(segment(id))/pin", json: ["pinned": pinned])
+    }
+
+    public func codingDelete(id: String) async throws {
+        _ = try await send(OK.self, "api/coding-agents/\(segment(id))/delete", json: [:])
     }
 
 }

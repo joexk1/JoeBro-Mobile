@@ -7,9 +7,11 @@ struct ProviderLogoView: View {
     var size: CGFloat = 14
 
     private static let logos: [(String, String)] = [
-        ("openai|gpt-|^o[13]-|chatgpt|dall-e", "ProviderOpenAI"),
-        ("anthropic|claude", "ProviderAnthropic"),
-        ("google|gemini|gemma|antigravity|\\bagy\\b", "ProviderGoogle"),
+        ("openai|codex|gpt-|^o[13]-|chatgpt|dall-e", "ProviderOpenAI"),
+        ("claude|anthropic", "ProviderClaude"),
+        ("opencode", "ProviderOpenCode"),
+        ("antigravity|\\bagy\\b", "AntigravityLogo"),
+        ("google|gemini|gemma", "ProviderGoogle"),
         ("meta|llama(?![.\\-_ ]?cpp)", "ProviderMeta"),
         ("mistral", "ProviderMistral"),
         ("qwen|alibaba", "ProviderQwen"),
@@ -34,7 +36,9 @@ struct ProviderLogoView: View {
             if model.localizedCaseInsensitiveContains("apple") {
                 Image(systemName: "apple.logo").resizable().scaledToFit()
             } else if let asset {
-                Image(asset).renderingMode(.template).resizable().scaledToFit()
+                Image(asset)
+                    .renderingMode(["ProviderClaude", "AntigravityLogo"].contains(asset) ? .original : .template)
+                    .resizable().scaledToFit()
             } else {
                 Text(String(model.prefix(1)).uppercased())
                     .font(.jb(size * 0.68, .heavy))

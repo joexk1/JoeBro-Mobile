@@ -80,6 +80,18 @@ public final class JoeBroAPI: @unchecked Sendable {
         return data
     }
 
+    public func liveStream(_ path: String, body: [String: Any]) throws -> (URLRequest, URLSession) {
+        var req = try request(path, method: "POST")
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try JSONSerialization.data(withJSONObject: body)
+        return (req, streamSession)
+    }
+
+    public func liveReset() async {
+        guard let req = try? request("/api/live/reset", method: "POST") else { return }
+        _ = try? await session.data(for: req)
+    }
+
     func fetch<T: Decodable>(_ type: T.Type, _ path: String, query: [URLQueryItem] = []) async throws -> T {
         let req = try request(path, query: query)
         for attempt in 0...1 {
@@ -92,6 +104,38 @@ public final class JoeBroAPI: @unchecked Sendable {
             }
         }
         throw JoeBroAPIError.invalidResponse
+    }
+
+    /// The checked response body as-is, for callers that keep a disk copy for instant launch.
+    func fetchData(_ path: String, query: [URLQueryItem] = []) async throws -> Data {
+        let (data, response) = try await session.data(for: try request(path, query: query))
+        return try checked(data, response)
+    }
+
+    /// The backend's live event bus (/api/events/stream): one decoded `data:` object per event.
+    /// Ends when the connection drops; callers reconnect.
+    func eventStream(agentID: String? = nil) -> AsyncThrowingStream<[String: Any], Error> {
+        AsyncThrowingStream { continuation in
+            let task = Task {
+                do {
+                    let query = agentID.map { [URLQueryItem(name: "agent_id", value: $0)] } ?? []
+                    var req = try request("api/events/stream", query: query)
+                    req.timeoutInterval = 3600
+                    let (bytes, response) = try await streamSession.bytes(for: req)
+                    guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw JoeBroAPIError.invalidResponse }
+                    for try await line in bytes.lines {
+                        try Task.checkCancellation()
+                        if line.hasPrefix(":") { continuation.yield(["type": "ping"]); continue }   // keep-alive: proves the link is up
+                        guard line.hasPrefix("data: "),
+                              let obj = (try? JSONSerialization.jsonObject(with: Data(line.dropFirst(6).utf8))) as? [String: Any]
+                        else { continue }
+                        continuation.yield(obj)
+                    }
+                    continuation.finish()
+                } catch { continuation.finish(throwing: error) }
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
     }
 
     func send<T: Decodable>(_ type: T.Type, _ path: String, method: String = "POST", json: [String: Any]? = nil, form: [String: String]? = nil) async throws -> T {
@@ -242,21 +286,7 @@ public final class JoeBroAPI: @unchecked Sendable {
         if let value = update.endpointID { body["endpoint_id"] = value }
         return try await send(PulseEnvelope.self, "api/pulse", json: body).pulse
     }
-    public func runPulse() async throws -> JBPulseRunResult {
-        try await send(JBPulseRunResult.self, "api/pulse", json: ["action": "run"])
-    }
     public func agents() async throws -> [JBAgent] { try await fetch(AgentsEnvelope.self, "api/agents").agents }
-    public func spawnAgent(prompt: String, title: String, permissionMode: String = "readonly") async throws -> JBAgent {
-        let result = try await send(SpawnEnvelope.self, "api/agents", json: [
-            "prompt": prompt, "title": title, "permission_mode": permissionMode, "notify": true
-        ])
-        guard let launched = result.agents.first else { throw JoeBroAPIError.invalidResponse }
-        if let fresh = try? await agents().first(where: { $0.id == launched.id }) { return fresh }
-        return JBAgent(id: launched.id, title: launched.title, status: "queued")
-    }
-    public func stopAgent(id: String) async throws {
-        _ = try await send(OK.self, "api/agents/\(segment(id))/cancel")
-    }
     public func calendarStatus() async throws -> JBCalendarStatus {
         try await fetch(JBCalendarStatus.self, "api/calendar/status")
     }
@@ -321,10 +351,6 @@ public final class JoeBroAPI: @unchecked Sendable {
         return EmailMessage(detail: detail, messageID: raw["message_id"]?.stringValue,
                             references: raw["references"]?.stringValue)
     }
-    public func emailDetail(uid: String, folder: String = "INBOX") async throws -> JBEmailDetail {
-        try await emailMessage(uid: uid, folder: folder).detail
-    }
-
     private struct EmailMutation: Decodable { let success: Bool }
     private func emailAction(_ action: String, uid: String, folder: String, method: String = "POST") async throws {
         let req = try request("api/email/\(action)/\(segment(uid))", method: method,
@@ -385,10 +411,6 @@ public final class JoeBroAPI: @unchecked Sendable {
     /// Archives the document; the row is kept.
     public func deleteDocument(_ id: String) async throws {
         _ = try await send(OK.self, "api/document/\(segment(id))", method: "DELETE")
-    }
-
-    public func documentPDFURL(_ id: String) -> URL? {
-        URL(string: "api/document/\(segment(id))/export-pdf", relativeTo: baseURL)
     }
 
     // MARK: - Bound folder (workdir) files

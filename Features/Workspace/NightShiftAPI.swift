@@ -174,7 +174,6 @@ extension WorkspaceAPI {
     /// Route that resumes a coding session on a linked machine (start_coding_session).
     /// Not in reports/feature-api.md yet: change this one constant when the backend names it.
 
-    private struct AgentsEnv: Decodable { let agents: [JBAgentRecord] }
     /// Raw bytes of an authenticated GET (review screenshots).
     func nightScreenshot(_ id: String) async throws -> Data {
         struct Wrap: Decodable { }

@@ -12,26 +12,47 @@ private struct ViewportBottomKey: PreferenceKey {
     static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
 }
 
+/// Reference-typed scroll measurements so 120Hz preference updates never trigger SwiftUI body redraws.
+private final class TranscriptScrollMetrics {
+    var contentBottom: CGFloat = 0
+    var viewportBottom: CGFloat = 0
+    var lastStreamJump: CFAbsoluteTime = 0
+}
+
 /// The message transcript. It owns the composer inset so that the two
 /// measurements used by the jump-to-bottom button are taken in the same
 /// (global) space and therefore stay correct whatever the composer's height.
 struct ChatTranscriptView<Composer: View>: View {
     let store: ChatStore
+    var targetLine: Binding<UUID?> = .constant(nil)
     var onOpenDocument: (ChatDocumentRef) -> Void
     @ViewBuilder var composer: () -> Composer
 
     private static var bottomID: String { "chat-bottom" }
 
     @Environment(\.scenePhase) private var scenePhase
-    @State private var contentBottom: CGFloat = 0
-    @State private var viewportBottom: CGFloat = 0
+    @State private var metrics = TranscriptScrollMetrics()
+    @State private var scrolledUp = false
     @State private var followingLatest = true
     @State private var layoutTask: Task<Void, Never>?
 
-    /// Both probes use global coordinates. The last message is considered
-    /// visible once its bottom is within a short swipe of the viewport edge.
-    private var scrolledUp: Bool {
-        contentBottom > 0 && viewportBottom > 0 && contentBottom - viewportBottom > 60
+    private func updateScrollEdge(_ proxy: ScrollViewProxy) {
+        let up = metrics.contentBottom > 0 && metrics.viewportBottom > 0
+            && (metrics.contentBottom - metrics.viewportBottom) > 60
+        if up != scrolledUp {
+            scrolledUp = up
+            if !up { followingLatest = true }
+        }
+        // Only auto-correct lazy markdown height growth while actively streaming or pinning.
+        if followingLatest, store.busy,
+           metrics.contentBottom > 0, metrics.viewportBottom > 0,
+           metrics.contentBottom - metrics.viewportBottom > 28 {
+            let now = CFAbsoluteTimeGetCurrent()
+            if now - metrics.lastStreamJump >= 0.09 {
+                metrics.lastStreamJump = now
+                jump(proxy, animated: false)
+            }
+        }
     }
 
     var body: some View {
@@ -45,6 +66,14 @@ struct ChatTranscriptView<Composer: View>: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .zIndex(1)
             }
+                .onChange(of: targetLine.wrappedValue) { _, target in
+                    guard let target else { return }
+                    targetLine.wrappedValue = nil
+                    guard store.lines.contains(where: { $0.id == target }) else { return }
+                    followingLatest = false
+                    layoutTask?.cancel()
+                    proxy.scrollTo(target, anchor: .top)
+                }
                 .onChange(of: store.lines.count) { _, _ in
                     // A submitted message should be visible immediately. The
                     // lazy stack may lay its new rows out after this callback,
@@ -64,6 +93,9 @@ struct ChatTranscriptView<Composer: View>: View {
                 }
                 .onChange(of: store.lines.last?.text.count ?? 0) { _, _ in
                     guard followingLatest else { return }
+                    let now = CFAbsoluteTimeGetCurrent()
+                    guard now - metrics.lastStreamJump >= 0.09 else { return }
+                    metrics.lastStreamJump = now
                     jump(proxy, animated: false)
                 }
                 .onChange(of: scenePhase) { _, phase in
@@ -71,8 +103,9 @@ struct ChatTranscriptView<Composer: View>: View {
                     jumpAfterLayout(proxy)
                 }
                 .task(id: store.selectedSessionID) {
-                    contentBottom = 0
-                    viewportBottom = 0
+                    metrics.contentBottom = 0
+                    metrics.viewportBottom = 0
+                    scrolledUp = false
                     followingLatest = true
                     // Opening a chat must land on the newest message, not the top.
                     jump(proxy, animated: false)
@@ -104,22 +137,12 @@ struct ChatTranscriptView<Composer: View>: View {
             if drag.translation.height > 8 { followingLatest = false }
         })
         .onPreferenceChange(ContentBottomKey.self) { bottom in
-            contentBottom = bottom
-            // Lazy markdown rows can replace estimated heights after scrollTo.
-            // Correct both an undershoot and an overshoot using the laid-out
-            // anchor, only while the user is following the newest message.
-            guard followingLatest, bottom > 0, viewportBottom > 0,
-                  bottom - viewportBottom > 24 else { return }
-            jump(proxy, animated: false)
+            metrics.contentBottom = bottom
+            updateScrollEdge(proxy)
         }
         .onPreferenceChange(ViewportBottomKey.self) { bottom in
-            viewportBottom = bottom
-            guard followingLatest, contentBottom > 0, bottom > 0,
-                  contentBottom - bottom > 24 else { return }
-            jump(proxy, animated: false)
-        }
-        .onChange(of: scrolledUp) { _, isUp in
-            if !isUp { followingLatest = true }
+            metrics.viewportBottom = bottom
+            updateScrollEdge(proxy)
         }
     }
 
@@ -154,7 +177,8 @@ struct ChatTranscriptView<Composer: View>: View {
     private func jumpButton(_ proxy: ScrollViewProxy) -> some View {
         if scrolledUp {
             Button {
-                contentBottom = viewportBottom
+                metrics.contentBottom = metrics.viewportBottom
+                scrolledUp = false
                 followingLatest = true
                 jump(proxy, animated: true)
             } label: {

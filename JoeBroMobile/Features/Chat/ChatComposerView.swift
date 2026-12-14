@@ -10,7 +10,9 @@ struct ChatComposerView: View {
     @Binding var showFilePicker: Bool
     var voice: VoiceCapture
     var mainAgent = false
+    var onPersonalCommand: ((String) -> Void)?
     var onOpenWorkdir: (() -> Void)? = nil
+    var onOpenLive: (() -> Void)? = nil
     @FocusState private var inputFocused: Bool
     @State private var showPhotoPicker = false
     @State private var slash = SlashCommandSource()
@@ -24,6 +26,13 @@ struct ChatComposerView: View {
     }
     private var suggestions: [SlashCommand] {
         guard let q = slashQuery else { return [] }
+        if mainAgent {
+            guard store.pendingAttachments.isEmpty else { return [] }
+            return [("/find", "Search this conversation"), ("/settings", "Open settings"),
+                    ("/compact", "Compact conversation…"), ("/clear", "Clear conversation…")]
+                .filter { $0.0.hasPrefix("/" + q.lowercased()) }
+                .map { SlashCommand(kind: .menu, name: $0.0, label: $0.1) }
+        }
         return slash.commands(main: mainAgent, query: q)
     }
 
@@ -49,13 +58,13 @@ struct ChatComposerView: View {
         .jbSurface(.panel, radius: JB.rPanel)
         .overlay(alignment: .top) {
             if !suggestions.isEmpty {
-                SlashSuggestions(items: suggestions, onPick: accept)
+                SlashSuggestions(items: Array(suggestions.prefix(8)), onPick: accept)
                     .alignmentGuide(.top) { $0[.bottom] + 8 }
             }
         }
         .animation(JB.snap, value: suggestions.map(\.id))
         .sensoryFeedback(.impact(weight: .light), trigger: sent)
-        .task { await slash.loadSkills(api: store.api) }
+        .task { if !mainAgent { await slash.loadSkills(api: store.api) } }
         .padding(.horizontal, 10)
         .padding(.bottom, 5)
         .photosPicker(isPresented: $showPhotoPicker, selection: $selectedPhoto, matching: .images)
@@ -143,27 +152,49 @@ struct ChatComposerView: View {
     // MARK: - Input
 
     private var inputRow: some View {
-        HStack(alignment: .bottom, spacing: 8) {
+        let compactIcons = mainAgent && onOpenLive != nil && !inputFocused
+        return HStack(alignment: .bottom, spacing: compactIcons ? 4 : 8) {
             if inputFocused {
                 Menu {
                     Button("Attach file", systemImage: "paperclip") { showFilePicker = true }
                     Button("Attach photo", systemImage: "photo") { showPhotoPicker = true }
                     Button("Dictate", systemImage: "mic") { toggleVoice() }
+                    if mainAgent, let onOpenLive {
+                        Button("Live voice", systemImage: "bolt.fill") {
+                            inputFocused = false
+                            onOpenLive()
+                        }
+                    }
                 } label: { composerIcon("plus") }
                     .accessibilityLabel("Add attachment or voice")
             } else {
-                Button { showFilePicker = true } label: { composerIcon("paperclip") }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Attach file")
+                // One "+" for attachments (as while typing) leaves the field room for its placeholder.
+                Menu {
+                    Button("Attach file", systemImage: "paperclip") { showFilePicker = true }
+                    Button("Attach photo", systemImage: "photo") { showPhotoPicker = true }
+                } label: { composerIcon("plus", width: compactIcons ? 36 : 44) }
+                    .accessibilityLabel("Add attachment")
 
-                PhotosPicker(selection: $selectedPhoto, matching: .images) { composerIcon("photo") }
-                    .accessibilityLabel("Attach photo")
+                if mainAgent, let onOpenLive {
+                    Button {
+                        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                        onOpenLive()
+                    } label: {
+                        Image(systemName: "bolt.fill")
+                            .font(.jb(16, .semibold))
+                            .foregroundStyle(JB.accent)
+                            .frame(width: 36, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Live voice mode")
+                }
 
                 Button(action: toggleVoice) {
                     Image(systemName: voice.isRecording ? "stop.circle" : "mic")
                         .font(.jbHeadline)
                         .foregroundStyle(voice.isRecording ? JB.danger : JB.ink2)
-                        .frame(width: 44, height: 44)
+                        .frame(width: compactIcons ? 36 : 44, height: 44)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -173,7 +204,7 @@ struct ChatComposerView: View {
             TextField("Message JoeBro", text: Bindable(store).draft, axis: .vertical)
                 .lineLimit(1...5)
                 .focused($inputFocused)
-                .font(.jbBody)
+                .font(.jbMono(15))
                 .foregroundStyle(JB.ink)
                 .padding(.horizontal, 14)
                 .padding(.vertical, 11)
@@ -196,15 +227,21 @@ struct ChatComposerView: View {
         }
     }
 
-    private func composerIcon(_ symbol: String) -> some View {
+    private func composerIcon(_ symbol: String, width: CGFloat = 44) -> some View {
         Image(systemName: symbol)
             .font(.jbHeadline)
             .foregroundStyle(JB.ink2)
-            .frame(width: 44, height: 44)
+            .frame(width: width, height: 44)
             .contentShape(Rectangle())
     }
 
     private func accept(_ cmd: SlashCommand) {
+        if mainAgent, let onPersonalCommand {
+            store.draft = ""
+            inputFocused = false
+            onPersonalCommand(cmd.name)
+            return
+        }
         switch cmd.kind {
         case .skill: store.draft = cmd.name + " "; return
         case .menu: store.draft = cmd.name + " "; return
@@ -230,7 +267,7 @@ struct ChatComposerView: View {
 
     private func submit() {
         if store.busy { Task { await store.stopCurrentTurn() }; return }
-        if let cmd = suggestions.first(where: { $0.name == store.draft.trimmingCharacters(in: .whitespaces) }),
+        if let cmd = suggestions.first(where: { $0.name == store.draft.trimmingCharacters(in: .whitespaces).lowercased() }),
            cmd.kind != .skill { accept(cmd); return }
         sent += 1
         store.send()

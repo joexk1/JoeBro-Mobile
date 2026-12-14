@@ -24,7 +24,10 @@ struct JoeBroAgentView: View {
     @State private var voice = VoiceCapture()
     @State private var openDocument: ChatDocumentRef?
     @State private var conversationAction: ConversationAction?
+    @State private var finding = false
+    @State private var foundLine: UUID?
     @State private var headerZoneHeight: CGFloat = 220
+    @State private var showLiveVoice = false
 
     private enum ConversationAction {
         case compact, clear
@@ -75,10 +78,23 @@ struct JoeBroAgentView: View {
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
-                    ChatTranscriptView(store: store, onOpenDocument: { openDocument = $0 }) {
+                    ChatTranscriptView(store: store, targetLine: $foundLine, onOpenDocument: { openDocument = $0 }) {
                         ChatComposerView(store: store, selectedPhoto: $selectedPhoto,
                                          showFilePicker: $showFilePicker, voice: voice,
-                                         mainAgent: true)
+                                         mainAgent: true, onPersonalCommand: { name in
+                                             switch name {
+                                             case "/find": finding = true
+                                             case "/settings": onOpenSettings()
+                                             case "/compact": conversationAction = .compact
+                                             case "/clear": conversationAction = .clear
+                                             default: break
+                                             }
+                                         },
+                                         onOpenLive: {
+                                             withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) {
+                                                 showLiveVoice = true
+                                             }
+                                         })
                     }
                 }
             }
@@ -88,6 +104,14 @@ struct JoeBroAgentView: View {
             .fileImporter(isPresented: $showFilePicker, allowedContentTypes: [.item],
                           allowsMultipleSelection: true) { result in
                 Task { await uploadFiles(result) }
+            }
+            .sheet(isPresented: $finding) {
+                ThreadSearch(lines: store.lines) { id in
+                    finding = false
+                    foundLine = id
+                }
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
             }
             .sheet(item: $openDocument) { document in
                 NavigationStack {
@@ -130,19 +154,45 @@ struct JoeBroAgentView: View {
                 Button("Allow once") { Task { await store.answerPermission("allow") } }
                 Button("Always allow this session") { Task { await store.answerPermission("always") } }
             } message: { Text(store.permission?.command ?? "") }
+
+            if showLiveVoice {
+                JoeBroLiveVoiceView(
+                    api: store.api,
+                    onTurnSaved: { Task { await store.load() } },
+                    onClose: {
+                        withAnimation(.spring(response: 0.36, dampingFraction: 0.88)) {
+                            showLiveVoice = false
+                        }
+                        Task {
+                            await store.load()
+                            try? await Task.sleep(for: .milliseconds(700))
+                            await store.load()
+                        }
+                    }
+                )
+                .transition(.asymmetric(
+                    insertion: .opacity.combined(with: .scale(scale: 0.90, anchor: .bottom)),
+                    removal: .opacity.combined(with: .scale(scale: 0.93, anchor: .bottom))
+                ))
+                .zIndex(100)
+            }
         }
+        .toolbar(showLiveVoice ? .hidden : .visible, for: .tabBar)
     }
 
     // Same layout as JBTopBar on the other tabs, drawn over the banner.
     private var headerBar: some View {
         ZStack {
-            Text("JoeBro")
+            Text("Personal Agent")
                 .font(.jb(17, .semibold)).tracking(-0.2)
                 .foregroundStyle(hasBanner ? Color.white : JB.ink)
                 .shadow(color: .black.opacity(hasBanner ? 0.45 : 0), radius: 6, y: 1)
                 .accessibilityAddTraits(.isHeader)
             HStack {
-                Color.clear.frame(width: 40, height: 40)
+                JBRoundButton(symbol: "magnifyingglass", label: "Find in conversation", onBanner: hasBanner) {
+                    finding = true
+                }
+                .disabled(store.lines.isEmpty)
                 Spacer()
                 JBRoundButton(symbol: "gearshape", label: "Settings", onBanner: hasBanner, action: onOpenSettings)
             }
@@ -315,15 +365,12 @@ private struct JoeBroFigure: View {
     let color: Color
     let glance: CGFloat
     let mouthOpen: Bool
+    @Environment(\.self) private var env
 
     private var ink: Color {
-        let uiColor = UIColor(color)
-        var red: CGFloat = 0
-        var green: CGFloat = 0
-        var blue: CGFloat = 0
-        var alpha: CGFloat = 0
-        guard uiColor.getRed(&red, green: &green, blue: &blue, alpha: &alpha) else { return .black }
-        return red * 0.299 + green * 0.587 + blue * 0.114 < 0.5 ? .white : .black
+        let c = color.resolve(in: env)
+        let lum = Double(c.red) * 0.299 + Double(c.green) * 0.587 + Double(c.blue) * 0.114
+        return lum < 0.5 ? .white : .black
     }
 
     var body: some View {
@@ -395,6 +442,56 @@ private struct JoeBroFigure: View {
                 .frame(width: mouthOpen ? 9 : 11, height: mouthOpen ? 8 : 3)
                 .offset(y: 10)
                 .opacity(expression == .speaking ? 1 : 0)
+        }
+    }
+}
+
+/// Search only the loaded conversation. No network request or model turn.
+private struct ThreadSearch: View {
+    let lines: [ChatLine]
+    let select: (UUID) -> Void
+    @State private var query = ""
+    @Environment(\.dismiss) private var dismiss
+
+    private struct Hit: Identifiable {
+        let id: UUID
+        let author: String
+        let excerpt: AttributedString
+    }
+
+    private var hits: [Hit] {
+        let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        return lines.reversed().compactMap { line in
+            guard !line.text.isEmpty, line.role == "user" || line.role == "assistant" else { return nil }
+            let text = line.text
+            let match = term.isEmpty ? nil : text.range(of: term, options: [.caseInsensitive, .diacriticInsensitive])
+            guard term.isEmpty || match != nil else { return nil }
+            let start = text.index(match?.lowerBound ?? text.startIndex, offsetBy: -40, limitedBy: text.startIndex) ?? text.startIndex
+            let snippet = (start == text.startIndex ? "" : "…") + String(text[start...].prefix(175))
+            var excerpt = AttributedString(snippet.replacingOccurrences(of: "\n", with: " "))
+            if !term.isEmpty, let range = excerpt.range(of: term, options: [.caseInsensitive, .diacriticInsensitive]) {
+                excerpt[range].backgroundColor = JB.accent.opacity(0.22)
+            }
+            return Hit(id: line.id, author: line.role == "user" ? "You" : "Personal Agent", excerpt: excerpt)
+        }
+    }
+
+    var body: some View {
+        NavigationStack {
+            let results = hits
+            List(results) { hit in
+                Button { select(hit.id) } label: {
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text(hit.author).font(.jb(12, .medium)).foregroundStyle(JB.ink3)
+                        Text(hit.excerpt).font(.jb(15)).foregroundStyle(JB.ink).lineLimit(3)
+                    }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+                }.buttonStyle(.plain)
+            }
+            .overlay { if results.isEmpty { ContentUnavailableView.search(text: query) } }
+            .navigationTitle(query.isEmpty ? "Recent messages" : "\(results.count) matches")
+            .navigationBarTitleDisplayMode(.inline)
+            .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "Find in conversation")
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Close") { dismiss() } } }
         }
     }
 }

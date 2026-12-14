@@ -7,7 +7,10 @@ struct NewCodingAgentSheet: View {
     let api: JoeBroAPI
     var initialRepo: String = ""
     var initialPrompt: String = ""
-    var onStarted: () -> Void
+    /// T3 context handoff: same workspace and host as this agent, another harness, a new agent.
+    var handoverFrom: JBAgentRecord? = nil
+    /// The new agent's id, so the caller can open it straight away.
+    var onStarted: (String?) -> Void
     @Environment(\.dismiss) private var dismiss
 
     private enum Mode: String, CaseIterable { case fresh = "New", resume = "Resume" }
@@ -19,6 +22,8 @@ struct NewCodingAgentSheet: View {
         let models: [String: [JBCodingModel]]?
         let hosts: [NSHost]?
         let folders: [CapFolder]?
+        let permission_modes: [String: [JBPermissionMode]]?
+        let claude_profile_hosts: [String]?
     }
     private struct HarnessInfo: Decodable, Identifiable, Hashable {
         let id: String
@@ -35,6 +40,7 @@ struct NewCodingAgentSheet: View {
     private struct Session: Decodable, Identifiable, Hashable {
         let id: String
         let repo: String?, host: String?, agent: String?, summary: String?, branch: String?, at: String?, resume_id: String?
+        let claude_profile: String?
     }
     private struct BrowseReply: Decodable {
         let path: String?
@@ -46,6 +52,10 @@ struct NewCodingAgentSheet: View {
         let agent_id: String?
     }
 
+    #if PERSONAL
+    @AppStorage("joebroClaudeProfile") private var claudeProfile = "joe"
+    @State private var claudeProfileHosts: Set<String> = []
+    #endif
     @State private var mode: Mode = .fresh
     @State private var localHost = ""
     @State private var hosts: [NSHost] = []
@@ -70,7 +80,8 @@ struct NewCodingAgentSheet: View {
 
     @State private var agent = "claude"
     @State private var model = ""
-    @State private var permission = "edits"
+    @State private var permission = ""
+    @State private var serverPermissions: [String: [JBPermissionMode]] = [:]
     @State private var worktree = false
     @State private var prompt = ""
     @State private var resumeQuery = ""
@@ -144,6 +155,19 @@ struct NewCodingAgentSheet: View {
     var body: some View {
         NavigationStack {
             Form {
+                if let src = handoverFrom {
+                    Section("Hand over from") {
+                        HStack(spacing: 8) {
+                            ProviderLogoView(model: src.harness, size: 14)
+                            Text(src.displayTitle).font(.jb(14, .semibold)).lineLimit(1)
+                        }
+                        if let stopped = (src.messages ?? []).last(where: { $0.role == "notice" })?.content {
+                            Text(stopped).font(.jb(12)).foregroundStyle(JB.warn)
+                        }
+                        Text("Its conversation goes across as context. The new agent opens in the same workspace.")
+                            .font(.jb(12)).foregroundStyle(JB.ink2)
+                    }
+                } else {
                 Section {
                     Picker("Mode", selection: $mode) {
                         ForEach(Mode.allCases, id: \.self) { m in Text(m.rawValue).tag(m) }
@@ -166,7 +190,8 @@ struct NewCodingAgentSheet: View {
                     }
                 }
 
-                if mode == .fresh {
+                }
+                if mode == .fresh || handoverFrom != nil {
                     freshSections
                 } else {
                     resumeSections
@@ -178,7 +203,7 @@ struct NewCodingAgentSheet: View {
                     }
                 }
             }
-            .navigationTitle("Coding Agent")
+            .navigationTitle(handoverFrom == nil ? "Coding Agent" : "Hand over")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
@@ -227,22 +252,23 @@ struct NewCodingAgentSheet: View {
             }
             .listRowInsets(EdgeInsets(top: 6, leading: 12, bottom: 6, trailing: 12))
 
+            #if PERSONAL
+            if agent == "claude" && claudeProfileHosts.contains(host.lowercased()) { claudeProfilePicker }
+            #endif
             Picker("Model", selection: $model) {
                 Text("Default").tag("")
                 ForEach(modelOptions) { m in Text(m.label).tag(m.id) }
             }
-            Picker("Permissions", selection: $permission) {
-                Text("Ask first").tag("ask")
-                Text("Accept edits").tag("edits")
-                Text("Full access").tag("full")
-            }
-            if isMacHost {
-                Toggle(isOn: $worktree) {
-                    Label("Isolate in git worktree", systemImage: "arrow.triangle.branch")
+            if let modes = serverPermissions[agent], !modes.isEmpty {
+                Picker("Permissions", selection: $permission) {
+                    Text("Default").tag("")
+                    ForEach(modes) { mode in Text(mode.label).tag(mode.id) }
                 }
+                .onChange(of: agent) { _, _ in permission = "" }
             }
         }
 
+        if handoverFrom == nil {
         Section {
             if showBrowser {
                 folderBrowserRows
@@ -272,20 +298,23 @@ struct NewCodingAgentSheet: View {
                 .textCase(nil)
             }
         }
+        }
 
-        if !folder.isEmpty {
+        if !folder.isEmpty || handoverFrom != nil {
             Section("Prompt") {
-                TextField("What should it work on? (optional)", text: $prompt, axis: .vertical)
+                TextField(handoverFrom == nil ? "What should it work on? (optional)" : "Anything to add? (optional)",
+                          text: $prompt, axis: .vertical)
                     .lineLimit(2...5)
-                Button { Task { await start(resume: nil) } } label: {
+                Button { Task { if handoverFrom != nil { await handover() } else { await start(resume: nil) } } } label: {
                     HStack {
                         Spacer()
-                        Label("Start coding agent", systemImage: "play.fill")
+                        Label(handoverFrom == nil ? "Start coding agent" : "Hand over",
+                              systemImage: handoverFrom == nil ? "play.fill" : "arrow.triangle.swap")
                             .font(.jb(16, .semibold))
                         Spacer()
                     }
                 }
-                .disabled(busy || folder.isEmpty)
+                .disabled(busy || (handoverFrom == nil && folder.isEmpty))
             }
         }
     }
@@ -346,6 +375,11 @@ struct NewCodingAgentSheet: View {
                 .textInputAutocapitalization(.never).autocorrectionDisabled()
             TextField("Optional follow-up message…", text: $prompt, axis: .vertical).lineLimit(1...3)
         }
+        #if PERSONAL
+        if claudeProfileHosts.contains(host.lowercased()) {
+            Section { claudeProfilePicker }
+        }
+        #endif
         Section("Recent sessions") {
             if resumable.isEmpty {
                 Text(loading ? "Loading sessions…" : "No recent sessions to resume on this device.")
@@ -358,7 +392,8 @@ struct NewCodingAgentSheet: View {
                             VStack(alignment: .leading, spacing: 3) {
                                 Text((s.summary ?? "").isEmpty ? ((s.repo ?? "") as NSString).lastPathComponent : s.summary!)
                                     .font(.jb(15, .medium)).foregroundStyle(JB.ink).lineLimit(2)
-                                Text([((s.repo ?? "") as NSString).lastPathComponent, s.branch ?? "", rel(s.at)]
+                                Text([((s.repo ?? "") as NSString).lastPathComponent, s.branch ?? "", rel(s.at),
+                                      Flavor.isPersonal ? s.claude_profile?.capitalized ?? "" : ""]
                                     .filter { !$0.isEmpty }.joined(separator: " · "))
                                     .font(.jb(12.5)).foregroundStyle(JB.ink3).lineLimit(1)
                             }
@@ -421,14 +456,17 @@ struct NewCodingAgentSheet: View {
         defer { loading = false }
         if !initialRepo.isEmpty && repo.isEmpty { repo = initialRepo }
         if !initialPrompt.isEmpty && prompt.isEmpty { prompt = initialPrompt }
+        if let src = handoverFrom { host = src.host ?? host; repo = src.cwd ?? repo }
         async let capsReq: CapabilitiesReply? = try? api.fetch(CapabilitiesReply.self, "api/coding-agents/capabilities")
         async let memReq: SessionsEnv? = try? api.fetch(SessionsEnv.self, "/api/shared-memory/sessions",
                                                         query: [URLQueryItem(name: "limit", value: "50")])
-        async let agReq: [JBAgentRecord]? = try? api.agentRegistry()
-
-        let (caps, mem, ag) = await (capsReq, memReq, agReq)
+        let (caps, mem) = await (capsReq, memReq)
         if let caps {
             localHost = caps.local_host ?? ""
+            #if PERSONAL
+            claudeProfileHosts = Set(caps.claude_profile_hosts ?? [])
+            #endif
+            serverPermissions = caps.permission_modes ?? [:]
             if let hs = caps.harnesses, !hs.isEmpty {
                 harnesses = hs
                 if let first = hs.first(where: \.installed), hs.first(where: { $0.id == agent })?.installed == false {
@@ -440,16 +478,6 @@ struct NewCodingAgentSheet: View {
             if let fs = caps.folders { capFolders = fs }
         }
         var list = mem?.sessions ?? []
-        if let ag {
-            let known = Set(list.compactMap { ($0.resume_id ?? "").isEmpty ? nil : $0.resume_id! })
-            for a in ag where a.kind == .coding && (a.parentID ?? "").isEmpty {
-                guard let cwd = a.cwd, !cwd.isEmpty else { continue }
-                let native = a.id.split(separator: ":", maxSplits: 3).last.map(String.init) ?? a.id
-                if known.contains(native) || known.contains(a.id) { continue }
-                list.append(Session(id: a.id, repo: cwd, host: a.host, agent: a.source,
-                                    summary: a.title, branch: nil, at: a.startedAt ?? a.createdAt, resume_id: a.id))
-            }
-        }
         list.sort { ($0.at ?? "") > ($1.at ?? "") }
         sessions = list
 
@@ -464,6 +492,37 @@ struct NewCodingAgentSheet: View {
         }
     }
 
+    #if PERSONAL
+    private var claudeProfilePicker: some View {
+        Picker("Claude account", selection: $claudeProfile) {
+            Text("Joe").tag("joe")
+            Text("Bear").tag("bear")
+        }
+        .pickerStyle(.segmented)
+    }
+    #endif
+
+    private func handover() async {
+        guard let src = handoverFrom else { return }
+        busy = true; error = nil
+        defer { busy = false }
+        var body: [String: Any] = ["from": src.id, "agent": agent]
+        if !permission.isEmpty { body["permission"] = permission }
+        if !model.isEmpty { body["model"] = model }
+        let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty { body["prompt"] = trimmed }
+        #if PERSONAL
+        if agent == "claude" && claudeProfileHosts.contains((src.host ?? "").lowercased()) { body["claude_profile"] = claudeProfile }
+        #endif
+        do {
+            let r = try await api.send(StartReply.self, "/api/coding-agents/handover", json: body)
+            if r.ok == false { error = r.detail ?? "Couldn't hand over"; return }
+            onStarted(r.agent_id); dismiss()
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+
     private func start(resume: Session?) async {
         busy = true; error = nil
         defer { busy = false }
@@ -474,17 +533,23 @@ struct NewCodingAgentSheet: View {
             "repo": useRepo,
             "host": useHost,
             "agent": useAgent,
-            "permission": permission,
         ]
+        #if PERSONAL
+        if useAgent == "claude" && claudeProfileHosts.contains(useHost.lowercased()) {
+            let saved = resume?.claude_profile ?? ""
+            body["claude_profile"] = saved.isEmpty ? claudeProfile : saved
+        }
+        #endif
+        if !permission.isEmpty && resume == nil { body["permission"] = permission }
         if !model.isEmpty && resume == nil { body["model"] = model }
         if worktree && resume == nil && isMacHost { body["worktree"] = true }
         let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmed.isEmpty { body["prompt"] = trimmed }
-        body["resume"] = resume?.resume_id ?? false
+        body["resume"] = resume?.id ?? false
         do {
             let r = try await api.send(StartReply.self, "/api/coding-agents/start", json: body)
             if r.ok == false { error = r.detail ?? "Couldn't start"; return }
-            onStarted(); dismiss()
+            onStarted(r.agent_id); dismiss()
         } catch {
             self.error = error.localizedDescription
         }

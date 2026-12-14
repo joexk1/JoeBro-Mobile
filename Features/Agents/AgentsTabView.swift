@@ -1,794 +1,870 @@
 import SwiftUI
 
+// MARK: - Disk cache (instant first frame)
+
+/// Last good agent list and per-agent transcripts, on disk, so the first frame paints
+/// without waiting for the network. The network replaces them a moment later.
+enum AgentCache {
+    private static let queue = DispatchQueue(label: "app.joebro.agent-cache", qos: .utility)
+    private static var dir: URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("JoeBro/agents", isDirectory: true)
+    }
+    private static func file(_ name: String) -> URL {
+        let safe = name.map { $0.isLetter || $0.isNumber || $0 == "-" ? $0 : "_" }
+        return dir.appendingPathComponent(String(safe.suffix(120)) + ".json")
+    }
+    static func read(_ name: String) -> Data? {
+        DemoMode.active ? nil : try? Data(contentsOf: file(name))
+    }
+    static func write(_ name: String, _ data: Data) {
+        guard !DemoMode.active else { return }
+        let url = file(name)
+        queue.async {
+            try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try? data.write(to: url, options: [.atomic, .completeFileProtectionUnlessOpen])
+        }
+    }
+
+    struct ListEnvelope: Decodable { let agents: [JBAgentRecord]? }
+    struct DetailEnvelope: Decodable { let agent: JBAgentRecord }
+
+    /// Transcripts opened this run, so going back into a chat is instant too.
+    @MainActor private static var details: [String: JBAgentRecord] = [:]
+    @MainActor private static var recentIDs: [String] = []
+    @MainActor static func cacheDetail(_ id: String, _ value: JBAgentRecord) {
+        recentIDs.removeAll { $0 == id }
+        recentIDs.append(id)
+        details[id] = value
+        if recentIDs.count > 8 { details.removeValue(forKey: recentIDs.removeFirst()) }
+    }
+
+    @MainActor static func detail(_ id: String) -> JBAgentRecord? {
+        if let hit = details[id] { return hit }
+        guard let data = read("detail-" + id),
+              let env = try? JSONDecoder().decode(DetailEnvelope.self, from: data) else { return nil }
+        cacheDetail(id, env.agent)
+        return env.agent
+    }
+}
+
+extension JoeBroAPI {
+    /// One coding agent with its transcript; the response is kept for an instant reopen.
+    @MainActor func codingDetail(id: String, full: Bool = false) async throws -> JBAgentRecord {
+        // Snappy: the last 200 messages unless the user asked for the whole thread ("N earlier").
+        let data = try await fetchData("api/agents/\(segment(id))", query: full ? [] : [URLQueryItem(name: "tail", value: "200")])
+        let record = try JSONDecoder().decode(AgentCache.DetailEnvelope.self, from: data).agent
+        AgentCache.cacheDetail(id, record)
+        if record.id != id { AgentCache.cacheDetail(record.id, record) }
+        AgentCache.write("detail-" + record.id, data)
+        return record
+    }
+}
+
+// MARK: - Live events
+
+/// One connection to the backend's event bus, shared by the list and the open chat.
+/// `agents.changed` bumps a per-agent tick (the open chat reloads at once) and a list tick.
+@MainActor @Observable
+final class AgentEvents {
+    static let shared = AgentEvents()
+    private(set) var listTick = 0
+    private(set) var ticks: [String: Int] = [:]
+    /// Reply text as the harness streams it, until the finished message lands in the transcript.
+    var streaming: [String: String] = [:]
+    /// Half-typed message per thread, kept when you leave the thread and come back.
+    var drafts: [String: String] = [:]
+    var fullHistory: Set<String> = []
+    /// Bumps after a reconnect: every list and open thread reloads whatever it missed while the link was down.
+    private(set) var epoch = 0
+    private var task: Task<Void, Never>?
+    private var watchdog: Task<Void, Never>?
+    private var api: JoeBroAPI?
+    private var lastSeen = Date()
+
+    func start(api: JoeBroAPI) {
+        guard task == nil || self.api !== api else { return }
+        task?.cancel()
+        self.api = api
+        lastSeen = Date()
+        task = Task { [weak self] in
+            var connections = 0
+            while !Task.isCancelled {
+                do {
+                    var fresh = true
+                    for try await event in api.eventStream() {
+                        guard let self else { return }
+                        self.lastSeen = Date()
+                        if fresh {                       // a (re)connection: catch up on what we missed while down
+                            fresh = false
+                            connections += 1
+                            if connections > 1 { self.catchUp() }
+                        }
+                        let type = event["type"] as? String ?? ""
+                        let data = event["data"] as? [String: Any]
+                        let id = (event["agent_id"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? data?["id"] as? String ?? ""
+                        if type == "agent.delta", !id.isEmpty, let chunk = data?["text"] as? String {
+                            self.streaming[id, default: ""] += chunk
+                            continue
+                        }
+                        guard type == "agents.changed" else { continue }
+                        if let ev = data?["event"] as? String, ["stop", "end", "prompt", "tool"].contains(ev) { self.streaming[id] = nil }   // a tool call ends the text segment (T3)
+                        if !id.isEmpty { self.ticks[id, default: 0] += 1 }
+                        self.listTick += 1
+                    }
+                } catch {}
+                try? await Task.sleep(for: .seconds(2))
+            }
+        }
+        // The server pings every 15 s. After sleep or a network change the socket can die without an error,
+        // so 40 s of silence means reconnect (and catch up) instead of waiting on the slow fallback polls.
+        watchdog?.cancel()
+        watchdog = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(10))
+                guard let self, self.task != nil else { return }
+                if Date().timeIntervalSince(self.lastSeen) > 40 { self.restart() }
+            }
+        }
+    }
+
+    /// Back in the foreground (or a dead link): fresh connection, then reload what changed meanwhile.
+    func restart() {
+        guard let api else { return }
+        task?.cancel(); task = nil
+        self.api = nil
+        start(api: api)
+        catchUp()
+    }
+
+    /// Going to the background: drop the socket (iOS would kill it anyway); `restart` brings it back.
+    func suspend() { task?.cancel(); task = nil; watchdog?.cancel(); watchdog = nil }
+
+    private func catchUp() {
+        streaming.removeAll()      // half-streamed text may have lost chunks: the transcript is the truth
+        epoch += 1
+    }
+
+    func stop() { task?.cancel(); task = nil; watchdog?.cancel(); watchdog = nil; api = nil }
+}
+
+// MARK: - List store
+
 @MainActor
 @Observable final class AgentsStore {
     let api: JoeBroAPI
-    let chatStore: ChatStore
-    let mainJoeBro: ChatStore
-    var agents: [JBAgentRecord] = []
-    var sessions: [JBSession] = []
-    var sessionsLoaded = false
-    var activeOnly = true
-    var filter: JBAgentKind?
+    /// Coding agents worth showing (the Mac sidebar's rule), pinned first.
+    var runs: [JBAgentRecord] = []
+    /// Every agent's subagents (parentID = the agent).
+    var subagents: [JBAgentRecord] = []
     var search = ""
-    var loading = true
-    private var hasLoaded = false
-    private var loadTask: Task<Void, Never>?
+    var loaded = false
     var error: String?
+    private var generation = 0
     private var poll: Task<Void, Never>?
+    private var pending = false
+    private var coalescer: Task<Void, Never>?
 
-    init(api: JoeBroAPI, chatStore: ChatStore, mainJoeBro: ChatStore) {
+    init(api: JoeBroAPI) {
         self.api = api
-        self.chatStore = chatStore
-        self.mainJoeBro = mainJoeBro
+        if let data = AgentCache.read("list") { apply(data, save: false) }
     }
 
-    /// The backend deduplicates by session. Repeat that rule for older registry
-    /// builds where one scheduled task also appears as a working chat.
-    var uniqueAgents: [JBAgentRecord] {
-        let existingSessions = Set(sessions.map(\.id))
-        let validRegistry = agents.filter { agent in
-            if agent.kind == .briefing || agent.id == "brf_current" { return false }
-            // The main JoeBro has its own card (mainJoeBro); its turns' registry
-            // rows would otherwise count it twice.
-            if agent.sessionID == Flavor.mainSessionID && mainJoeBro.busy { return false }
-            guard sessionsLoaded, let session = agent.sessionID, !session.isEmpty else { return true }
-            if existingSessions.contains(session) { return true }
-            // A running or queued run is live whether or not the (concurrently
-            // fetched) session list has caught up with its chat yet.
-            return agent.isLive
-        }
-        var preferred: [String: JBAgentRecord] = [:]
-        for agent in validRegistry {
-            guard let session = agent.sessionID?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  !session.isEmpty else { continue }
-            if let prior = preferred[session] {
-                if rank(agent.kind) < rank(prior.kind) { preferred[session] = agent }
-            } else { preferred[session] = agent }
-        }
-        var seenIDs = Set<String>()
-        let registry = validRegistry.filter { agent in
-            guard seenIDs.insert(agent.id).inserted else { return false }
-            guard let session = agent.sessionID?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  !session.isEmpty else { return true }
-            return preferred[session]?.id == agent.id
-        }
-        let represented = Set(registry.compactMap(\.sessionID))
-        let sessionAgents = sessions.filter { session in
-            session.mode == "agent" && session.id != "pulse_agent" && !represented.contains(session.id)
-        }.map { session in
-            JBAgentRecord(agentModeSession: session,
-                          kind: session.id.hasPrefix("task_session_") ? .task : .chat)
-        }
-        return (registry + sessionAgents).map { agent in
-            guard let session = agent.sessionID, chatStore.workingSessions.contains(session),
-                  agent.kind == .chat || agent.kind == .task else { return agent }
-            return JBAgentRecord(copying: agent, localStatus: "running")
-        }.sorted {
-            ($0.createdAt ?? "") > ($1.createdAt ?? "")
-        }
-    }
-
-    var scoped: [JBAgentRecord] { activeOnly ? uniqueAgents.filter(\.isActive) : uniqueAgents }
-
-    var visible: [JBAgentRecord] {
-        let byKind = filter.map { kind in scoped.filter { ($0.kind ?? .unknown) == kind } } ?? scoped
-        let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
-        let list = query.isEmpty ? byKind : byKind.filter { agent in
-            [agent.displayTitle, agent.progress ?? "", agent.result ?? "", agent.kind?.label ?? "", agent.status ?? ""]
-                .contains { $0.localizedCaseInsensitiveContains(query) }
-        }
-        let ordered = list.filter(\.isLive) + list.filter { !$0.isLive }
-        // Subagents sit directly under the agent that spawned them.
-        let ids = Set(ordered.map(\.id))
-        let children = Dictionary(grouping: ordered.filter { $0.kind == .subagent && ids.contains($0.parentID ?? "") },
-                                  by: { $0.parentID ?? "" })
-        let nested = Set(children.values.flatMap { $0 }.map(\.id))
-        return ordered.filter { !nested.contains($0.id) }.flatMap { [$0] + (children[$0.id] ?? []) }
-    }
-
-    var liveCount: Int { uniqueAgents.filter(\.isActive).count + (mainJoeBro.busy ? 1 : 0) }
-    var allCount: Int { uniqueAgents.count + 1 }
-    func count(for kind: JBAgentKind?) -> Int {
-        guard let kind else { return scoped.count + ((!activeOnly || mainJoeBro.busy) ? 1 : 0) }
-        return scoped.filter { ($0.kind ?? .unknown) == kind }.count
-    }
-
-    var recentFinished: JBAgentRecord? {
-        uniqueAgents.first { !$0.isLive && (filter == nil || ($0.kind ?? .unknown) == filter) }
-    }
-
-    /// Name of the agent or chat session that spawned `agent`, if known.
-    func parentName(of agent: JBAgentRecord) -> String? {
-        guard let parent = agent.parentID, !parent.isEmpty else { return nil }
-        if let match = agents.first(where: { $0.id == parent || $0.sessionID == parent }) {
-            return match.displayTitle
-        }
-        if let session = sessions.first(where: { $0.id == parent }), !session.name.isEmpty {
-            return session.name
-        }
-        return nil
-    }
-
-    private func rank(_ kind: JBAgentKind?) -> Int {
-        switch kind ?? .unknown {
-        case .task: 0
-        case .research: 1
-        case .chat: 2
-        case .subagent, .coding, .briefing, .unknown: 3
-        }
-    }
-
-    func load() async {
-        if let loadTask { await loadTask.value; return }
-        loading = !hasLoaded
-        let task = Task { @MainActor in
-            defer { loading = false; loadTask = nil }
-            async let sessionRequest = loadSessions()
-            do {
-                let result = try await api.agentRegistry()
-                try Task.checkCancellation()
-                agents = result
-                loading = false
-                hasLoaded = true
-                error = nil
-                // RootView owns Live Activity updates. Refresh must finish as
-                // soon as its data requests finish, independently of WidgetKit.
-            } catch {
-                if !Task.isCancelled { self.error = error.localizedDescription }
+    enum Scope: String, CaseIterable {
+        case all = "All", working = "Working", waiting = "Needs you", unread = "Unread"
+        var symbol: String {
+            switch self {
+            case .all: "square.grid.2x2"
+            case .working: "waveform"
+            case .waiting: "hand.raised.fill"
+            case .unread: "circle.fill"
             }
-            await sessionRequest
         }
-        loadTask = task
-        await task.value
+        func matches(_ run: JBAgentRecord) -> Bool {
+            let needsInput = run.status == "waiting" || run.status == "needs_approval"
+            switch self {
+            case .all: return true
+            case .working: return run.isLive && !needsInput
+            case .waiting: return needsInput && run.hostUp != false
+            case .unread: return run.unread == true
+            }
+        }
+    }
+    var scope = Scope.all
+    var offline = false
+    var visible: [JBAgentRecord] {
+        let q = search.trimmingCharacters(in: .whitespacesAndNewlines)
+        return runs.filter { r in
+            guard scope.matches(r) else { return false }
+            if q.isEmpty { return true }
+            return [r.taskTitle ?? "", r.title ?? "", r.project, r.cwd ?? "", r.harness, r.progress ?? ""].contains { $0.localizedCaseInsensitiveContains(q) }
+        }
+    }
+    var pinned: [JBAgentRecord] { visible.filter { $0.pinned == true } }
+    var others: [JBAgentRecord] { visible.filter { $0.pinned != true } }
+    var projects: [(name: String, runs: [JBAgentRecord])] {
+        var order: [String] = [], groups: [String: [JBAgentRecord]] = [:]
+        for r in others {
+            if groups[r.project] == nil { order.append(r.project) }
+            groups[r.project, default: []].append(r)
+        }
+        // Pinned folders first (in the order you pinned them), the rest by recency.
+        let pins = (UserDefaults.standard.string(forKey: "agentsPinnedProjects") ?? "")
+            .split(separator: "\n").map(String.init).filter { groups[$0] != nil }
+        return (pins + order.filter { !pins.contains($0) }).map { ($0, groups[$0] ?? []) }
+    }
+    var liveCount: Int { runs.filter(\.isLive).count }
+
+    private static func shown(_ agents: [JBAgentRecord]) -> [JBAgentRecord] {
+        agents.filter { a in
+            a.kind == .coding && a.parentID == nil
+                && (a.sidebarKept == true || a.pinned == true || a.open == true || a.isLive || a.status == "waiting")
+        }.sorted { l, r in
+            if (l.pinned == true) != (r.pinned == true) { return l.pinned == true }
+            if l.pinned == true, (l.pinOrder ?? 0) != (r.pinOrder ?? 0) { return (l.pinOrder ?? 0) < (r.pinOrder ?? 0) }
+            return (l.lastWork ?? "", l.createdAt ?? "", l.id) > (r.lastWork ?? "", r.createdAt ?? "", r.id)
+        }
     }
 
-    /// A user pull supersedes a poll instead of silently returning or waiting
-    /// for a stale request to finish. Keep the last good rows during refresh.
+    private func apply(_ data: Data, save: Bool) {
+        guard let env = try? JSONDecoder().decode(AgentCache.ListEnvelope.self, from: data) else { return }
+        let all = env.agents ?? []
+        let shown = Self.shown(all)
+        let subs = all.filter { $0.parentID != nil && ($0.kind == .subagent || $0.kind == .coding) }
+        if shown != runs { runs = shown }
+        if subs != subagents { subagents = subs }
+        loaded = true
+        if save { AgentCache.write("list", data) }
+    }
+
     func refresh() async {
-        if let task = loadTask {
-            task.cancel()
-            await task.value
-        }
-        guard !Task.isCancelled else { return }
-        await load()
-    }
-
-    private func loadSessions() async {
+        generation += 1
+        let mine = generation
         do {
-            let result = try await api.sessions()
-            try Task.checkCancellation()
-            sessions = result
-            sessionsLoaded = true
-        } catch { /* Registry results remain useful when session lookup fails. */ }
+            let data = try await api.fetchData("api/agents", query: [URLQueryItem(name: "include", value: "coding")])
+            guard mine == generation else { return }
+            if offline { offline = false }
+            apply(data, save: true)
+            error = nil
+        } catch {
+            guard mine == generation, !Task.isCancelled else { return }
+            offline = true
+            if !ChatStore.isTransient(error), !loaded { self.error = error.localizedDescription }
+        }
     }
 
-    /// Poll only while this tab is visible. A new job can start elsewhere in
-    /// the app while the list is open, so keep checking after the last job ends.
+    /// A burst of events becomes one refresh (same as the Mac sidebar).
+    func scheduleRefresh() {
+        pending = true
+        guard coalescer == nil else { return }
+        coalescer = Task {
+            while pending {
+                pending = false
+                await refresh()
+                try? await Task.sleep(for: .milliseconds(150))
+            }
+            coalescer = nil
+        }
+    }
+
+    /// Fallback poll for when the event stream is down; the stream does the real work.
     func startPolling() {
         poll?.cancel()
         poll = Task {
             while !Task.isCancelled {
-                await load()
+                await refresh()
                 try? await Task.sleep(for: .seconds(liveCount > 0 ? 5 : 20))
             }
         }
     }
+    func stopPolling() { poll?.cancel(); poll = nil }
 
-    func stopPolling() { poll?.cancel(); poll = nil; loadTask?.cancel() }
+    func togglePin(_ r: JBAgentRecord) async {
+        guard r.pinned == true || runs.filter({ $0.pinned == true }).count < 10 else { return }
+        _ = try? await api.codingPin(id: r.id, pinned: r.pinned != true)
+        await refresh()
+    }
 
-    func cancel(_ agent: JBAgentRecord) async {
-        do {
-            if let session = agent.sessionID, chatStore.workingSessions.contains(session) {
-                try await api.stopChatAgentSession(id: session)
-            } else {
-                try await api.cancelAgent(id: agent.id)
-            }
-            await refresh()
+    /// X on the Mac: hide from the list. The session is kept and stays resumable.
+    func hide(_ r: JBAgentRecord) async {
+        runs.removeAll { $0.id == r.id }
+        try? await api.codingDelete(id: r.id)
+        await refresh()
+    }
+
+    func markRead(_ id: String) {
+        if let i = runs.firstIndex(where: { $0.id == id }), runs[i].unread == true {
+            runs[i].unread = false
         }
-        catch { self.error = error.localizedDescription }
+        Task { _ = try? await api.codingChange(id: id, action: "read") }
     }
 }
 
-/// JoeBro's research runs, working chats, and background tasks.
-private extension JBAgentKind {
-    @ViewBuilder func glyph(_ size: CGFloat = 15) -> some View {
-        switch self {
-        case .coding: JBIcon(.coding, size: size)
-        case .research: JBIcon(.research, size: size)
-        case .task: JBIcon(.tasks, size: size)
-        case .chat, .unknown, .briefing: JBIcon(.agent, size: size)
-        case .subagent: Image(systemName: "arrow.triangle.branch").font(.jb(size - 2))
-        }
-    }
-}
+// MARK: - Agents tab
 
 struct AgentsTabView: View {
     let api: JoeBroAPI
     let chatStore: ChatStore
     let mainJoeBro: ChatStore
     @State private var store: AgentsStore
-    @State private var open: JBAgentRecord?
-    @State private var stopTarget: JBAgentRecord?
-    @State private var showNewAgent = false
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Binding private var path: [String]
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var showNewAgent = DemoMode.option("-JoeBroNewAgent") != nil   // debug launch option (screenshots); nil in release
+    @State private var events = AgentEvents.shared
     var onOpenSettings: () -> Void = {}
     var onOpenJoeBro: () -> Void = {}
 
-    init(api: JoeBroAPI, chatStore: ChatStore, mainJoeBro: ChatStore,
+    init(api: JoeBroAPI, chatStore: ChatStore, mainJoeBro: ChatStore, path: Binding<[String]>,
          onOpenSettings: @escaping () -> Void = {}, onOpenJoeBro: @escaping () -> Void = {}) {
         self.api = api
         self.chatStore = chatStore
         self.mainJoeBro = mainJoeBro
+        _path = path
         self.onOpenSettings = onOpenSettings
         self.onOpenJoeBro = onOpenJoeBro
-        _store = State(initialValue: AgentsStore(api: api, chatStore: chatStore, mainJoeBro: mainJoeBro))
-    }
-
-    private var scroller: some View {
-        ScrollViewReader { proxy in
-        List {
-            Group {
-                filters
-                content
-                if DemoMode.option("-JoeBroAgentsEnd") != nil { Color.clear.frame(height: 1).id("agents-end") }
-            }
-            .listRowInsets(EdgeInsets(top: 5, leading: 16, bottom: 5, trailing: 16))
-            .listRowSeparator(.hidden)
-            .listRowBackground(Color.clear)
-        }
-        .listStyle(.plain)
-        .environment(\.defaultMinListRowHeight, 0)
-        .scrollContentBackground(.hidden)
-        .scrollBounceBehavior(.always, axes: .vertical)
-        .scrollIndicators(.hidden)
-        .refreshable { await store.refresh() }
-        .jbWallpaper()
-        .task(id: store.loading) {
-            // Demo/screenshots: `-JoeBroAgentsEnd 1` scrolls to the end of the list.
-            guard DemoMode.option("-JoeBroAgentsEnd") != nil, !store.loading else { return }
-            try? await Task.sleep(for: .milliseconds(800))
-            proxy.scrollTo("agents-end", anchor: .bottom)
-        }
-        }
+        _store = State(initialValue: AgentsStore(api: api))
     }
 
     var body: some View {
-        NavigationStack {
-            scroller
-            .jbTopBar("Agents", search: Bindable(store).search, searchPrompt: "Search agents",
-                      onAdd: { showNewAgent = true }, addLabel: "New coding agent", onSettings: onOpenSettings)
-            .sheet(isPresented: $showNewAgent) {
-                NewCodingAgentSheet(api: api) { Task { await store.refresh() } }
+        NavigationStack(path: $path) {
+            VStack(spacing: 0) {
+                if !store.runs.isEmpty || store.scope != .all { scopeBar }
+                if store.offline {
+                    Button { Task { await store.refresh() } } label: {
+                        Label("Offline · Retry", systemImage: "wifi.slash").font(.jb(13, .medium)).foregroundStyle(JB.warn)
+                    }.padding(.vertical, 6)
+                }
+                list
             }
-            .navigationDestination(item: $open) { agent in
-                AgentDetailView(api: api, agent: agent, chatStore: chatStore)
-            }
-            .task {
-                store.startPolling()
-                if mainJoeBro.selectedSessionID == nil { await mainJoeBro.load() }
-            }
-            .onDisappear { store.stopPolling() }
-            .alert("Agents", isPresented: alertBinding(Bindable(store).error)) {
-                Button("OK") { store.error = nil }
-            } message: { Text(store.error ?? "") }
-            .alert("Stop \(stopTarget?.displayTitle ?? "agent")?", isPresented: Binding(
-                get: { stopTarget != nil }, set: { if !$0 { stopTarget = nil } }
-            )) {
-                Button("Keep running", role: .cancel) { stopTarget = nil }
-                if let stopTarget {
-                    Button("Ask to stop", role: .destructive) {
-                        Task { await store.cancel(stopTarget) }
-                        self.stopTarget = nil
+                .jbTopBar("Agents", search: Bindable(store).search, searchPrompt: "Search agents",
+                          onAdd: { showNewAgent = true }, addLabel: "New coding agent", onSettings: onOpenSettings)
+                .jbWallpaper()
+                .sheet(isPresented: $showNewAgent) {
+                    NewCodingAgentSheet(api: api) { id in
+                        Task { await store.refresh() }
+                        if let id { path = [id] }
                     }
                 }
-            } message: {
-                Text("The backend will request cancellation. The run may take a moment to finish.")
-            }
+                .navigationDestination(for: String.self) { id in
+                    AgentDetailView(api: api, agentID: id, chatStore: chatStore, store: store)
+                }
+                .task {
+                    events.start(api: api)
+                    store.startPolling()
+                    #if DEBUG || PERSONAL
+                    // `-JoeBroOpenAgent <id|first>` opens a coding agent's thread at launch (screenshots, checks).
+                    if let id = DemoMode.option("-JoeBroOpenAgent"), path.isEmpty {
+                        for _ in 0..<40 where store.runs.isEmpty { try? await Task.sleep(for: .milliseconds(150)) }
+                        if let target = id == "first" ? store.runs.first?.id : id { path.append(target) }
+                    }
+                    #endif
+                }
+                .onChange(of: scenePhase) { _, phase in
+                    if phase == .active && path.isEmpty { store.startPolling() }
+                    else { store.stopPolling() }
+                }
+                .onChange(of: events.listTick) { _, _ in store.scheduleRefresh() }
+                .onChange(of: events.epoch) { _, _ in store.scheduleRefresh() }
+                .onDisappear { store.stopPolling() }
         }
     }
 
-    @ViewBuilder
-    private var content: some View {
-        if store.loading {
-            HStack { Spacer(); JBSpinner(size: 14); Spacer() }.frame(minHeight: 180)
-        } else if store.visible.isEmpty && !showJoeBroCard {
-            emptyState
-        } else {
-            sectionHeader
-            if showJoeBroCard { mainAgentCard }
-            ForEach(store.visible) { agent in
-                agentRow(agent)
+    private var filtering: Bool { store.scope != .all || !store.search.isEmpty }
+    private var scopeBar: some View {
+        HStack(spacing: 3) {
+            ForEach(AgentsStore.Scope.allCases, id: \.self) { scope in
+                let selected = store.scope == scope
+                let count = store.runs.lazy.filter(scope.matches).count
+                let tint = scope == .waiting && count > 0 ? JB.warn : JB.accent
+                Button {
+                    store.scope = scope
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(scope.rawValue).lineLimit(1).minimumScaleFactor(0.8)
+                            .foregroundStyle(count > 0 && scope == .waiting ? tint : selected ? JB.ink : JB.ink3)
+                        Text("\(count)").monospacedDigit()
+                    }
+                    .font(.jb(12, .medium))
+                    .foregroundStyle(selected ? JB.ink : JB.ink3)
+                    .frame(maxWidth: .infinity, minHeight: 40)
+                    .background(selected ? JB.ink.opacity(0.085) : .clear, in: Capsule())
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("\(scope.rawValue), \(count)")
+                .accessibilityAddTraits(selected ? .isSelected : [])
+                .help(scope.rawValue)
             }
         }
+        .padding(.horizontal, 12).padding(.bottom, 5)
     }
 
-    private var showJoeBroCard: Bool {
-        mainAgentMatchesSearch &&
-        store.filter == nil &&
-        (!store.activeOnly || mainJoeBro.busy)
-    }
-
-    private var mainAgentMatchesSearch: Bool {
-        let query = store.search.trimmingCharacters(in: .whitespacesAndNewlines)
-        return query.isEmpty || "JoeBro".localizedCaseInsensitiveContains(query)
-    }
-
-    private var mainAgentCard: some View {
-        Button(action: onOpenJoeBro) {
-            HStack(spacing: 12) {
-                JBIcon(.agent, size: 22).foregroundStyle(JB.accent)
-                    .frame(width: 40, height: 40)
-                    .background(JB.accentSoft, in: RoundedRectangle(cornerRadius: JB.rControl, style: .continuous))
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(Flavor.mainAgentName).font(.jbHeadline).foregroundStyle(JB.ink)
-                    HStack(spacing: 6) {
-                        JBStatusDot(color: mainJoeBro.busy ? JB.live : (mainJoeBro.mainConnectionIssue == nil ? JB.ink3 : JB.danger),
-                                    live: mainJoeBro.busy, size: 6)
-                        Text(mainJoeBro.busy ? "working" : mainJoeBro.mainConnectionIssue == nil ? "idle" : "offline")
-                            .font(.jb(11)).foregroundStyle(JB.ink2)
-                    }
+    private var list: some View {
+        List {
+            if !store.loaded && store.runs.isEmpty {
+                HStack { Spacer(); JBSpinner(size: 14); Spacer() }
+                    .frame(minHeight: 160).listRowBackground(Color.clear).listRowSeparator(.hidden)
+            } else if store.visible.isEmpty {
+                emptyState.listRowBackground(Color.clear).listRowSeparator(.hidden)
+            } else {
+                if !store.pinned.isEmpty {
+                    Section { ForEach(store.pinned) { row($0) } } header: { sectionHeader("Pinned") }
                 }
-                Spacer(minLength: 4)
-                Image(systemName: "chevron.right").font(.jb(11)).foregroundStyle(JB.ink3)
+                // Grouped by project (most recently active first), like the Mac sidebar.
+                ForEach(store.projects, id: \.name) { group in
+                    Section {
+                        if filtering || !collapsed.contains(group.name) { ForEach(group.runs) { row($0) } }
+                    } header: { projectHeader(group.name, count: group.runs.count) }
+                }
             }
-            .padding(14)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .jbSurface(.raised, radius: JB.rCard)
+        }
+        .listStyle(.insetGrouped)
+        .listSectionSpacing(.compact)
+        .contentMargins(.top, 6, for: .scrollContent)
+        .contentMargins(.bottom, 32, for: .scrollContent)
+        .scrollDismissesKeyboard(.immediately)
+        .clipped()
+        .environment(\.defaultMinListRowHeight, 0)
+        .scrollContentBackground(.hidden)
+        .refreshable { await store.refresh() }
+        .alert("Agents", isPresented: alertBinding(Bindable(store).error)) {
+            Button("OK") { store.error = nil }
+        } message: { Text(store.error ?? "") }
+    }
+
+    @AppStorage("agentsCollapsedProjects") private var collapsedRaw = ""
+    @AppStorage("agentsPinnedProjects") private var pinnedRaw = ""
+    private var pinned: [String] { pinnedRaw.split(separator: "\n").map(String.init) }
+    private func togglePin(_ name: String) {
+        var p = pinned
+        if let i = p.firstIndex(of: name) { p.remove(at: i) } else { p.append(name) }
+        withAnimation(JB.snap) { pinnedRaw = p.joined(separator: "\n") }
+    }
+    private var collapsed: Set<String> { Set(collapsedRaw.split(separator: "\n").map(String.init)) }
+    /// Tap a project to fold its agents away (remembered); folded, it shows how many.
+    private func projectHeader(_ name: String, count: Int) -> some View {
+        let folded = !filtering && collapsed.contains(name)
+        return Button {
+            guard !filtering else { return }
+            var c = collapsed
+            if folded { c.remove(name) } else { c.insert(name) }
+            withAnimation(JB.snap) { collapsedRaw = c.sorted().joined(separator: "\n") }
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "chevron.right").font(.system(size: 9, weight: .semibold))
+                    .rotationEffect(.degrees(folded ? 0 : 90)).opacity(filtering ? 0 : 1)
+                Text(name).font(.jb(12.5, .medium))
+                if pinned.contains(name) { Image(systemName: "pin.fill").font(.system(size: 9)) }
+                Spacer()
+                if folded { Text("\(count)").font(.jbMono(11)) }
+            }
+            .foregroundStyle(JB.ink3)
+            .frame(minHeight: 34)
             .contentShape(Rectangle())
         }
-        .buttonStyle(JBPressStyle())
-        .accessibilityLabel("JoeBro, \(mainJoeBro.busy ? "working now" : mainJoeBro.mainConnectionIssue == nil ? "standing by" : "offline")")
-        .accessibilityHint("Opens JoeBro's conversation")
-    }
-
-    private var sectionHeader: some View {
-        HStack {
-            Text(store.activeOnly ? "Running" : "Recent").jbEyebrow()
-            Spacer()
-            JBDotNumber(value: "\(store.visible.count + (showJoeBroCard ? 1 : 0))", dot: 1.6, tint: JB.ink2)
-        }
-        .padding(.horizontal, 2)
-        .padding(.top, 4)
-    }
-
-    private func agentRow(_ agent: JBAgentRecord) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            agentRowButton(agent)
-            if agent.kind == .coding, agent.status == "waiting" {
-                AgentApprovalButtons(api: api, agentID: agent.id) { await store.refresh() }
-            }
-        }
-        .padding(14)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .jbSurface(.raised, radius: JB.rCard)
-        .overlay(RoundedRectangle(cornerRadius: JB.rCard, style: .continuous)
-            .strokeBorder(JB.warn.opacity(agent.status == "waiting" ? 0.5 : 0), lineWidth: 1))
-        .padding(.leading, agent.kind == .subagent && agent.parentID != nil ? 22 : 0)
-    }
-
-    @ViewBuilder private func agentRowButton(_ agent: JBAgentRecord) -> some View {
-        if agent.isLive && agent.cancelRequested != true {
-            Button { open = agent } label: { row(agent) }
-                .buttonStyle(JBPressStyle())
-                .contextMenu {
-                    Button("Ask to stop", systemImage: "stop", role: .destructive) { stopTarget = agent }
-                }
-        } else {
-            Button { open = agent } label: { row(agent) }
-                .buttonStyle(JBPressStyle())
-        }
-    }
-
-    private var filters: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 6) {
-                scopeChip("Active", count: store.liveCount, on: store.activeOnly) { store.activeOnly = true }
-                scopeChip("All", count: store.allCount, on: !store.activeOnly) { store.activeOnly = false }
-                Spacer()
-                if store.filter != nil {
-                    Button("Clear") { withAnimation(reduceMotion ? nil : JB.snap) { store.filter = nil } }
-                        .font(.jb(11, .medium)).foregroundStyle(JB.ink2)
-                }
-            }
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    ForEach([JBAgentKind.chat, .coding, .research, .task, .subagent], id: \.self) { kind in
-                        kindChip(kind)
-                    }
-                }
-            }
-        }
-        .padding(.bottom, 4)
-    }
-
-    private func scopeChip(_ label: String, count: Int, on: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            HStack(spacing: 6) {
-                Text(label).font(.jb(12, .medium))
-                Text("\(count)").font(.jb(12)).foregroundStyle(on ? JB.accent : JB.ink3).contentTransition(.numericText())
-            }
-            .foregroundStyle(on ? JB.ink : JB.ink2)
-            .padding(.horizontal, 11).padding(.vertical, 7)
-            .background(RoundedRectangle(cornerRadius: JB.rControl, style: .continuous).fill(on ? JB.accentSoft : .clear))
-        }
         .buttonStyle(.plain)
-        .sensoryFeedback(.selection, trigger: on)
-    }
-
-    private func kindChip(_ kind: JBAgentKind) -> some View {
-        let selected = store.filter == kind
-        return Button {
-            withAnimation(reduceMotion ? nil : JB.snap) { store.filter = selected ? nil : kind }
-        } label: {
-            HStack(spacing: 7) {
-                kind.glyph(14)
-                Text(kind.label).font(.jb(12, .medium))
-                Text("\(store.count(for: kind))").font(.jb(12)).foregroundStyle(JB.ink3)
-                    .contentTransition(.numericText())
-            }
-            .foregroundStyle(selected ? JB.ink : JB.ink2)
-            .padding(.horizontal, 11).frame(height: 34)
-            .jbSurface(selected ? .raised : .panel, radius: JB.rControl)
-            .overlay(RoundedRectangle(cornerRadius: JB.rControl, style: .continuous)
-                .strokeBorder(selected ? JB.accent.opacity(0.6) : .clear, lineWidth: 1))
+        .contextMenu {
+            Button(pinned.contains(name) ? "Unpin folder" : "Pin folder to top",
+                   systemImage: pinned.contains(name) ? "pin.slash" : "pin") { togglePin(name) }
         }
-        .buttonStyle(.plain)
-        .accessibilityLabel("\(kind.label), \(store.count(for: kind)) \(store.activeOnly ? "active" : "total")")
+        .textCase(nil)
+        .padding(.leading, -4)
     }
 
-    private func row(_ agent: JBAgentRecord) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .top, spacing: 12) {
-                (agent.kind ?? .unknown).glyph(18)
-                    .foregroundStyle(JB.ink)
-                    .frame(width: 36, height: 36)
-                    .background(JB.accentSoft.opacity(agent.isLive ? 1 : 0.5), in: RoundedRectangle(cornerRadius: JB.rControl, style: .continuous))
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(agent.displayTitle)
-                        .font(.jb(15, .semibold)).foregroundStyle(JB.ink)
-                        .lineLimit(2).multilineTextAlignment(.leading)
-                    if agent.kind == .subagent, agent.parentID != nil {
-                        Text("from \(store.parentName(of: agent) ?? "agent")")
-                            .font(.jb(11)).foregroundStyle(JB.ink3).lineLimit(1)
+    private func sectionHeader(_ text: String) -> some View {
+        Text(text).jbEyebrow().padding(.leading, -4)
+    }
+
+    private func row(_ r: JBAgentRecord) -> some View {
+        let unavailable = store.offline || r.hostUp == false
+        let waiting = !unavailable && r.status == "waiting"
+        return VStack(alignment: .leading, spacing: 10) {
+            Button { store.markRead(r.id); path.append(r.id) } label: {
+                HStack(spacing: 12) {
+                    ProviderLogoView(model: r.harness.isEmpty ? "claude" : r.harness, size: 18)
+                        .frame(width: 34, height: 34)
+                        .background(JB.raised, in: RoundedRectangle(cornerRadius: JB.rControl + 1, style: .continuous))
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(shortTitle(r))
+                            .font(.jbProse(15, (r.unread == true || waiting) ? .semibold : .regular))
+                            .foregroundStyle(JB.ink).lineLimit(1)
+                        if let detail = r.detailLine {
+                            Text(detail)
+                                .font(.jb(12.5)).foregroundStyle(waiting ? JB.warn : r.isLimited ? JB.danger.opacity(0.85) : JB.ink3)
+                                .lineLimit(1)
+                        }
                     }
-                    HStack(spacing: 7) {
-                        JBStatusDot(color: statusColor(agent), live: agent.isLive && agent.status != "waiting" && agent.status != "queued", size: 6)
-                        Text(statusLabel(agent).prefix(1).uppercased() + statusLabel(agent).dropFirst())
-                        if agent.kind == .research, let count = agent.sourceCount, count > 0 { Text("· \(count) sources") }
-                    }
-                    .font(.jb(13, agent.isLive ? .medium : .regular))
-                    .foregroundStyle(agent.status == "waiting" ? JB.warn : agent.isLive ? JB.live : JB.ink3)
+                    Spacer(minLength: 6)
+                    if unavailable {
+                        Label("Offline", systemImage: "wifi.slash")
+                            .font(.jb(11, .medium)).foregroundStyle(JB.ink2)
+                    } else { indicator(r, waiting: waiting) }
                 }
-                Spacer(minLength: 5)
-                Image(systemName: "chevron.right").font(.jb(11)).foregroundStyle(JB.ink3)
+                .padding(.vertical, 4)
+                .contentShape(Rectangle())
             }
-            if let preview = agent.isLive ? agent.progress : (agent.failed ? agent.error : agent.result),
-               !preview.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                Text(preview.trimmingCharacters(in: .whitespacesAndNewlines))
-                    .font(.jbCaption).foregroundStyle(JB.ink2)
-                    .lineLimit(2).multilineTextAlignment(.leading)
-            }
-            if let date = [agent.finishedAt, agent.startedAt, agent.createdAt].compactMap({ $0 }).first(where: { !$0.isEmpty }) {
-                Text(agentRelativeDate(date)).font(.jb(12)).foregroundStyle(JB.ink3)
+            .buttonStyle(.plain)
+            if waiting, r.prompt?.options.isEmpty != false {
+                AgentApprovalButtons(api: api, agentID: r.id) { await store.refresh() }
+                    .padding(.leading, 46)
             }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        // Live agents carry a phosphor edge so running vs finished reads at a glance.
-        .overlay(alignment: .leading) {
-            if agent.isLive {
-                Capsule().fill(agent.status == "waiting" ? JB.warn : JB.live).frame(width: 3).padding(.vertical, 2).offset(x: -10)
+        .saturation(unavailable ? 0 : 1)
+        .opacity(unavailable ? 0.55 : 1)
+        .listRowBackground(JB.panelFill)
+        .listRowInsets(EdgeInsets(top: 8, leading: 14, bottom: 8, trailing: 14))
+        .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+            Button { Task { await store.hide(r) } } label: { Label("Hide", systemImage: "xmark") }
+                .tint(JB.ink3)
+        }
+        .swipeActions(edge: .leading) {
+            Button { Task { await store.togglePin(r) } } label: {
+                Label(r.pinned == true ? "Unpin" : "Pin", systemImage: r.pinned == true ? "pin.slash" : "pin")
+            }
+            .tint(JB.accent)
+        }
+        .contextMenu {
+            Button(r.pinned == true ? "Unpin" : "Pin to top", systemImage: r.pinned == true ? "pin.slash" : "pin") {
+                Task { await store.togglePin(r) }
+            }
+            Button("Hide from list", systemImage: "xmark") { Task { await store.hide(r) } }
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(shortTitle(r)), \(r.harness), \(unavailable ? "Offline" : r.activity)")
+    }
+
+    @ViewBuilder private func indicator(_ r: JBAgentRecord, waiting: Bool) -> some View {
+        HStack(spacing: 5) {
+            if r.pinned == true {
+                Image(systemName: "pin.fill").font(.system(size: 9)).foregroundStyle(JB.ink3.opacity(0.7))
+            }
+            if waiting {
+                Text("Needs you").font(.jb(11.5, .medium)).foregroundStyle(JB.warn)
+            } else if r.isLive {
+                AgentThinkingLine(width: 22, height: 10)
+            } else if r.isLimited && (r.unread == true || r.detailLine != nil) {
+                Image(systemName: "exclamationmark.circle.fill")          // stopped by a limit or error
+                    .font(.system(size: 14)).foregroundStyle(JB.danger.opacity(r.unread == true ? 1 : 0.5))
+                    .accessibilityLabel("Stopped")
+            } else if r.unread == true {
+                Image(systemName: "checkmark.circle.fill")                // finished, not read yet
+                    .font(.system(size: 14)).foregroundStyle(JB.done)
+                    .accessibilityLabel("New reply")
+            } else {
+                Text(r.lastWorkAgo).font(.jbMono(11)).foregroundStyle(JB.ink3)   // quiet: when it last worked
             }
         }
-        .contentShape(Rectangle())
+    }
+
+    private func shortTitle(_ r: JBAgentRecord) -> String {
+        if let tt = r.taskTitle, !tt.isEmpty { return tt }
+        let t = (r.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if let sep = t.range(of: " · ", options: .backwards) {
+            let folder = String(t[sep.upperBound...]).trimmingCharacters(in: .whitespaces)
+            if !folder.isEmpty { return folder }
+        }
+        return t.isEmpty ? "Agent" : t
     }
 
     private var emptyState: some View {
-        VStack(spacing: 10) {
-            JBEmptyState(art: store.search.isEmpty ? (store.activeOnly ? .sleep : .inbox) : .search,
-                         text: store.search.isEmpty ? (store.activeOnly ? "Quiet right now" : "No agents yet") : "No matches")
-            if store.filter != nil {
-                Button("Show all kinds") { store.filter = nil }.buttonStyle(.jbSecondary)
+        VStack(spacing: 12) {
+            JBEmptyState(art: filtering ? .search : .sleep,
+                         text: filtering ? "No matches" : "No agents yet")
+            if filtering {
+                Button("Clear filters") { store.search = ""; store.scope = .all }.buttonStyle(.jbSecondary)
+            } else {
+                Button("Start a coding agent") { showNewAgent = true }.buttonStyle(.jbSecondary)
             }
         }
-        .frame(maxWidth: .infinity).padding(.vertical, 24)
+        .frame(maxWidth: .infinity).padding(.vertical, 40)
     }
 }
 
-/// One agent's full result, plus a way into the chat transcript behind it.
-/// Coding agents open as a chat: transcript, approvals and a composer.
+// MARK: - One agent
+
+/// A coding agent opens as its chat. Other agent kinds (old research runs, chat agents)
+/// show their result as a report.
 struct AgentDetailView: View {
     let api: JoeBroAPI
-    let agent: JBAgentRecord
-    /// Agents that ran in a chat can be opened in that chat, which is where
-    /// their full transcript lives.
+    let agentID: String
     let chatStore: ChatStore
+    var store: AgentsStore? = nil
+    private let seed: JBAgentRecord?
     @State private var full: JBAgentRecord?
     @State private var resolvedID: String?
     @State private var loading = true
+    @State private var loadingNow = false
+    @State private var reloadPending = false
     @State private var error: String?
-    @State private var confirmStop = false
+    @State private var stopping = false
     @State private var showHandoff = false
-    @State private var cancelNote: String?
-    @State private var sessionMessages: [JBAgentMessage] = []
+    @State private var showNew = false
+    @State private var handedTo: String?
+    @State private var events = AgentEvents.shared
 
-    private var activeID: String { resolvedID ?? full?.id ?? agent.id }
+    init(api: JoeBroAPI, agentID: String, chatStore: ChatStore, store: AgentsStore? = nil) {
+        self.api = api
+        self.agentID = agentID
+        self.chatStore = chatStore
+        self.store = store
+        seed = nil
+        // Instant: the last transcript we saw, else the list's copy; the network refreshes it.
+        _full = State(initialValue: AgentCache.detail(agentID) ?? store?.runs.first { $0.id == agentID })
+    }
 
-    private var current: JBAgentRecord {
-        let record = full ?? agent
-        guard let session = record.sessionID else { return record }
-        if chatStore.workingSessions.contains(session) {
-            return JBAgentRecord(copying: record, localStatus: "running")
+    /// Older entry point (push inbox, chats): a record in hand.
+    init(api: JoeBroAPI, agent: JBAgentRecord, chatStore: ChatStore) {
+        self.api = api
+        agentID = agent.id
+        self.chatStore = chatStore
+        seed = agent
+        _full = State(initialValue: AgentCache.detail(agent.id) ?? agent)
+    }
+
+    @Environment(\.scenePhase) private var scenePhase
+    private var activeID: String { resolvedID ?? full?.id ?? agentID }
+    private var current: JBAgentRecord? { full ?? seed }
+
+    var body: some View {
+        Group {
+            if let current, current.kind == .coding {
+                chat(current)
+            } else if let current {
+                AgentReportView(api: api, agent: current, chatStore: chatStore)
+            } else if loading {
+                ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                VStack(spacing: 10) {
+                    Text("Session unavailable").font(.jb(15, .semibold)).foregroundStyle(JB.ink)
+                    Button("Retry") { Task { await load() } }.buttonStyle(.jbSecondary)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
         }
-        if record.isSessionOnly { return JBAgentRecord(copying: record, localStatus: "idle") }
-        return record
+        .navigationBarTitleDisplayMode(.inline)
+        .jbWallpaper()
+        .task(id: "\(agentID)|\(scenePhase)") {
+            guard scenePhase == .active else { return }
+            if current?.kind == .coding || seed == nil { _ = try? await api.codingChange(id: agentID, action: "read") }
+            while !Task.isCancelled {
+                await load()
+                let live = current?.isLive == true
+                try? await Task.sleep(for: .seconds(live ? 4 : 15))   // the event stream does the fast path
+            }
+        }
+        .onChange(of: events.ticks[activeID]) { _, _ in Task { await load() } }
+        .onChange(of: events.epoch) { _, _ in Task { await load() } }
+        .alert("Agent", isPresented: alertBinding($error)) {
+            Button("OK") { error = nil }
+        } message: { Text(error ?? "") }
+        .navigationDestination(item: $handedTo) { id in
+            AgentDetailView(api: api, agentID: id, chatStore: chatStore, store: store)
+        }
     }
-    private var displayedMessages: [JBAgentMessage] { current.messages ?? sessionMessages }
-    private var displayedResult: String? {
-        if let result = current.result, !result.isEmpty { return result }
-        if current.isSessionOnly { return sessionMessages.last(where: { $0.role == "assistant" })?.content }
-        return nil
+
+    private func chat(_ r: JBAgentRecord) -> some View {
+        AgentChatThread(api: api, agent: r, subagents: store?.subagents.filter { $0.parentID == r.id } ?? [],
+                        onHandover: { showHandoff = true }, onNewAgent: { showNew = true }) { await load() }
+            .toolbar {
+                ToolbarItem(placement: .principal) { titleView(r) }
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    if let modes = r.permissionModes, !modes.isEmpty || !(r.permission ?? "").isEmpty {
+                        AgentPermissionMenu(api: api, agent: r) { await load() }
+                    }
+                    if r.isLive {
+                        Button { Task { await stop(r) } } label: {
+                            if stopping { ProgressView().controlSize(.small) } else { Image(systemName: "stop.circle") }
+                        }
+                        .disabled(stopping)
+                        .accessibilityLabel("Stop the current turn")
+                    }
+                    moreMenu(r)
+                }
+            }
+            .sheet(isPresented: $showNew) {
+                NewCodingAgentSheet(api: api) { id in
+                    Task { await store?.refresh() }
+                    if let id { handedTo = id }
+                }
+            }
+            .sheet(isPresented: $showHandoff) {
+                NewCodingAgentSheet(api: api, handoverFrom: r) { id in
+                    Task { await store?.refresh() }
+                    if let id { handedTo = id }
+                }
+            }
     }
-    private var displayedReport: String? {
-        guard let result = displayedResult else { return nil }
-        guard current.kind == .research, current.sources?.isEmpty == false,
+
+    private func titleView(_ r: JBAgentRecord) -> some View {
+        VStack(spacing: 1) {
+            HStack(spacing: 6) {
+                ProviderLogoView(model: r.harness.isEmpty ? "claude" : r.harness, size: 13)
+                Text(shortTitle(r)).font(.jb(15, .semibold)).foregroundStyle(JB.ink).lineLimit(1)
+            }
+            statusLine(r)
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    @ViewBuilder private func statusLine(_ r: JBAgentRecord) -> some View {
+        HStack(spacing: 4) {
+            if r.hostUp == false {
+                Label("Offline", systemImage: "wifi.slash").foregroundStyle(JB.ink3)
+            } else if r.status == "waiting" {
+                JBStatusDot(color: JB.warn, live: true, size: 5)
+                Text("Needs you").foregroundStyle(JB.warn)
+            } else if r.isLive {
+                Text("Working").foregroundStyle(JB.live)
+            } else if r.isLimited {
+                Image(systemName: "exclamationmark.circle.fill").foregroundStyle(JB.danger)
+                Text(r.activity == "Usage limit reached" ? "Usage limit reached" : "Stopped").foregroundStyle(JB.danger)
+            } else {
+                Text(r.status == "ended" ? "Ended" : "Done").foregroundStyle(JB.ink3)
+            }
+            if let host = r.host, !host.isEmpty {
+                Text("· " + host.uppercased()).font(.jbMono(10, .medium)).foregroundStyle(JB.ink3)
+            }
+        }
+        .font(.jb(11, .medium))
+    }
+
+    private func moreMenu(_ r: JBAgentRecord) -> some View {
+        Menu {
+            Button("Hand over…", systemImage: "arrow.triangle.swap") { showHandoff = true }
+            Button(r.pinned == true ? "Unpin" : "Pin to top", systemImage: r.pinned == true ? "pin.slash" : "pin") {
+                Task {
+                    _ = try? await api.codingPin(id: r.id, pinned: r.pinned != true)
+                    await load(); await store?.refresh()
+                }
+            }
+            if r.status != "ended" {
+                Button("End session", systemImage: "xmark.circle", role: .destructive) {
+                    Task {
+                        do { _ = try await api.codingEnd(id: activeID); await load() }
+                        catch { self.error = error.localizedDescription }
+                    }
+                }
+            }
+        } label: { Image(systemName: "ellipsis.circle") }
+        .accessibilityLabel("More")
+    }
+
+    private func shortTitle(_ r: JBAgentRecord) -> String {
+        if let tt = r.taskTitle, !tt.isEmpty { return tt }
+        let t = (r.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if let sep = t.range(of: " · ", options: .backwards) {
+            let folder = String(t[sep.upperBound...]).trimmingCharacters(in: .whitespaces)
+            if !folder.isEmpty { return folder }
+        }
+        return t.isEmpty ? "Agent" : t
+    }
+
+    /// Interrupt the current turn (the session stays; send again to carry on).
+    private func stop(_ r: JBAgentRecord) async {
+        stopping = true
+        defer { stopping = false }
+        do {
+            try await api.cancelAgent(id: r.id)
+            await load()
+        } catch { self.error = error.localizedDescription }
+    }
+
+    /// One load at a time; a request during a load runs once more right after (no stale overwrite).
+    private func load() async {
+        if current != nil, current?.kind != .coding, seed != nil {
+            if let d = try? await api.agentDetail(id: activeID) { full = d }
+            loading = false
+            return
+        }
+        if loadingNow { reloadPending = true; return }
+        loadingNow = true
+        defer { loadingNow = false }
+        repeat {
+            reloadPending = false
+            let target = activeID
+            if let d = try? await api.codingDetail(id: target, full: events.fullHistory.contains(target)), target == activeID {
+                if full != d { full = d }
+                if d.id != target { resolvedID = d.id }
+            }
+            loading = false
+        } while reloadPending && !Task.isCancelled
+    }
+}
+
+/// The harness's own permission modes in the chat's top bar, switchable live for agents JoeBro runs.
+/// A terminal session shows its live mode; only its terminal can switch it.
+struct AgentPermissionMenu: View {
+    let api: JoeBroAPI
+    let agent: JBAgentRecord
+    var onChanged: () async -> Void
+    @State private var picked: String?
+
+    private var modes: [JBPermissionMode] { agent.permissionModes ?? [] }
+    private var currentID: String { picked ?? agent.permission ?? "" }
+    private var full: Bool { ["bypassPermissions", "full-access", "allow", "yolo"].contains(currentID) }
+
+    var body: some View {
+        Menu {
+            ForEach(modes) { m in
+                Button {
+                    guard agent.structured == true else { return }
+                    picked = m.id
+                    Task {
+                        _ = try? await api.codingChange(id: agent.id, action: "permission", body: ["mode": m.id])
+                        await onChanged()
+                        picked = nil
+                    }
+                } label: {
+                    if currentID == m.id { Label(m.label, systemImage: "checkmark") } else { Text(m.label) }
+                }
+                .disabled(agent.structured != true && currentID != m.id)
+            }
+            if agent.structured != true {
+                Divider()
+                Text(agent.harness == "claude" ? "Switch with Shift+Tab in its terminal" : "Switch it in its terminal")
+            }
+        } label: {
+            Image(systemName: full ? "lock.open" : "lock.shield")
+                .foregroundStyle(full ? JB.warn : JB.ink)
+        }
+        .accessibilityLabel("Permission mode, \(modes.first { $0.id == currentID }?.label ?? currentID)")
+        .sensoryFeedback(.selection, trigger: picked)
+    }
+}
+
+/// A non-coding agent's result (research reports, old chat agents).
+private struct AgentReportView: View {
+    let api: JoeBroAPI
+    let agent: JBAgentRecord
+    let chatStore: ChatStore
+
+    private var report: String? {
+        guard let result = agent.result, !result.isEmpty else { return nil }
+        guard agent.kind == .research, agent.sources?.isEmpty == false,
               let range = result.range(of: "\n## Sources\n") else { return result }
         return String(result[..<range.lowerBound])
     }
 
     var body: some View {
-        Group {
-            if current.kind == .coding {
-                AgentChatThread(api: api, agent: current, header: AnyView(header)) { await reloadDetail() }
-                    .jbHidesTabBar()
-            } else {
-                reportBody
-            }
-        }
-        .navigationTitle(current.displayTitle)
-        .navigationBarTitleDisplayMode(.inline)
-        .jbWallpaper()
-        .toolbar {
-            if current.isLive {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("Stop", systemImage: "stop", role: .destructive) { confirmStop = true }
-                }
-            }
-            if current.kind == .coding && current.status != "ended" {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("Hand off", systemImage: "arrow.triangle.swap") { showHandoff = true }
-                }
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("End", systemImage: "xmark.circle") {
-                        Task {
-                            do {
-                                _ = try await api.codingEnd(id: activeID)
-                                await reloadDetail()
-                            } catch { self.error = error.localizedDescription }
-                        }
-                    }
-                }
-            }
-        }
-        .sheet(isPresented: $showHandoff) {
-            let lastReply = (current.messages ?? []).last(where: { $0.role == "assistant" })?.content ?? ""
-            let snippet = lastReply.isEmpty ? "" : "\n\nLast context from \(current.displayTitle):\n\(String(lastReply.prefix(1200)))"
-            let prompt = "Continuing work from \(current.displayTitle) in \(current.cwd ?? "").\(snippet)\n\nNext steps: "
-            NewCodingAgentSheet(api: api, initialRepo: current.cwd ?? "", initialPrompt: prompt) {
-                Task { await reloadDetail() }
-            }
-        }
-        .task {
-            await pollDetail()
-        }
-        .alert("Agent", isPresented: alertBinding($error)) {
-            Button("OK") { error = nil }
-        } message: { Text(error ?? "") }
-        .alert("Stop \(current.displayTitle)?", isPresented: $confirmStop) {
-            Button("Keep running", role: .cancel) { }
-            Button("Ask to stop", role: .destructive) {
-                Task {
-                    do {
-                        if let session = current.sessionID, chatStore.workingSessions.contains(session) {
-                            try await api.stopChatAgentSession(id: session)
-                        } else {
-                            try await api.cancelAgent(id: activeID)
-                        }
-                        cancelNote = "Stop requested"
-                        if !current.isSessionOnly { full = try await api.agentDetail(id: activeID) }
-                    } catch { self.error = error.localizedDescription }
-                }
-            }
-        } message: {
-            Text("The backend will request cancellation. The run may take a moment to finish.")
-        }
-    }
-
-    private func pollDetail() async {
-        if agent.isSessionOnly {
-            if let id = agent.sessionID {
-                repeat {
-                    do {
-                        let history = try await api.history(id)
-                        sessionMessages = history.history.map { JBAgentMessage(role: $0.role, content: $0.content) }
-                        error = nil
-                    } catch let loadError { self.error = loadError.localizedDescription }
-                    loading = false
-                    guard chatStore.workingSessions.contains(id) else { break }
-                    try? await Task.sleep(for: .seconds(5))
-                } while !Task.isCancelled
-            }
-            loading = false
-            return
-        }
-        // Keep a running detail open until its final result is available; coding agents stay
-        // open (they take new instructions any time) at a faster pace.
-        while !Task.isCancelled {
-            do {
-                let detail = try await api.agentDetail(id: activeID)
-                full = detail
-                if detail.id != activeID { resolvedID = detail.id }
-                error = nil
-            } catch let loadError {
-                if current.kind == .coding, let replacement = await findReplacement() {
-                    resolvedID = replacement.id
-                    full = (try? await api.agentDetail(id: replacement.id)) ?? replacement
-                    error = nil
-                } else if full == nil {
-                    // Only alert when we have nothing loaded; avoid repeating alerts on background polls.
-                    self.error = loadError.localizedDescription
-                    loading = false
-                    break
-                } else if current.kind == .coding {
-                    // Session ended/disappeared cleanly while open; stop polling quietly.
-                    break
-                }
-            }
-            loading = false
-            guard current.isLive || (current.kind == .coding && current.status != "ended") else { break }
-            let delay: Double = current.kind == .coding ? (current.isLive ? 2.5 : 10.0) : 5.0
-            try? await Task.sleep(for: .seconds(delay))
-        }
-    }
-
-    /// When an adopted `pid*` placeholder row is replaced by the agent's real session ID,
-    /// snap smoothly onto the replacement instead of failing with "no such agent".
-    private func findReplacement() async -> JBAgentRecord? {
-        guard let list = try? await api.agentRegistry() else { return nil }
-        let wantHarness = current.harness
-        let wantHost = current.host ?? (activeID.hasPrefix("code:") ? String(activeID.split(separator: ":").dropFirst().first ?? "") : "")
-        let wantCwd = current.cwd ?? ""
-        let candidates = list.filter { r in
-            r.kind == .coding && (r.parentID ?? "").isEmpty && r.id != activeID && r.status != "ended"
-                && (wantHarness.isEmpty || r.harness == wantHarness)
-                && (wantHost.isEmpty || (r.host ?? "").isEmpty || r.host == wantHost)
-        }
-        if !wantCwd.isEmpty {
-            let sameDir = candidates.filter { $0.cwd == wantCwd }
-            if sameDir.count == 1 { return sameDir[0] }
-        }
-        let sameTitle = candidates.filter { $0.title == current.title }
-        return sameTitle.count == 1 ? sameTitle[0] : nil
-    }
-
-    private func reloadDetail() async {
-        if let d = try? await api.agentDetail(id: activeID) {
-            full = d
-            if d.id != activeID { resolvedID = d.id }
-        } else if current.kind == .coding, let rep = await findReplacement() {
-            resolvedID = rep.id
-            full = (try? await api.agentDetail(id: rep.id)) ?? rep
-        }
-    }
-
-    private var reportBody: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                header
-                if loading && full == nil {
-                    HStack { Spacer(); JBSpinner(size: 14); Spacer() }.padding(.vertical, 30)
-                }
-                if let error = current.error, !error.isEmpty {
+                Text(agent.displayTitle).font(.jb(17, .semibold)).foregroundStyle(JB.ink)
+                if let error = agent.error, !error.isEmpty {
                     Text(error).font(.jb(12)).foregroundStyle(JB.danger)
                         .frame(maxWidth: .infinity, alignment: .leading).jbCard()
                 }
-                if let cancelNote {
-                    Text(cancelNote).font(.jb(11)).foregroundStyle(JB.ink2)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                if let result = displayedReport, !result.isEmpty {
-                    MarkdownText(text: result)
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .jbCard(padding: 16)
-                } else if !loading && !current.isLive {
-                    Text(current.isSessionOnly ? "No replies in this chat yet" : "No result")
-                        .font(.jb(11)).foregroundStyle(JB.ink3)
-                } else if current.isLive {
+                if let report {
+                    MarkdownText(text: report).textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading).jbCard(padding: 16)
+                } else if agent.isLive {
                     HStack(spacing: 6) { JBSpinner(); JBStreamCursor() }
+                } else {
+                    Text("No result").font(.jb(11)).foregroundStyle(JB.ink3)
                 }
-                if let sources = current.sources, !sources.isEmpty {
-                    ResearchSourcesView(sources: sources)
-                }
-                if !displayedMessages.isEmpty {
-                    VStack(alignment: .leading, spacing: 12) {
-                        Text("Transcript").jbEyebrow()
-                        ForEach(Array(displayedMessages.enumerated()), id: \.offset) { _, message in
-                            if message.role == "user" {
-                                Text(message.content).font(.jbBody).foregroundStyle(JB.ink)
-                                    .textSelection(.enabled).jbCard(padding: 12)
-                            } else {
-                                Text(message.content).font(.jbBody).foregroundStyle(JB.ink)
-                                    .textSelection(.enabled)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                            }
-                        }
-                    }
-                }
+                if let sources = agent.sources, !sources.isEmpty { ResearchSourcesView(sources: sources) }
             }
             .padding(16)
         }
         .scrollIndicators(.hidden)
     }
-
-    private var header: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
-                (current.kind ?? .unknown).glyph(15)
-                Text((current.kind ?? .unknown).label).font(.jb(11, .medium))
-                JBStatusDot(color: statusColor(current), live: current.isLive && current.status != "waiting" && current.status != "queued", size: 6)
-                Text(statusLabel(current).lowercased()).font(.jb(11))
-            }
-            .foregroundStyle(current.status == "waiting" ? JB.warn : JB.ink2)
-            if let model = current.model, !model.isEmpty {
-                Text(model.components(separatedBy: "/").last ?? model).font(.jb(11)).foregroundStyle(JB.ink3)
-            }
-            if let started = [current.startedAt, current.createdAt].compactMap({ $0 }).first(where: { !$0.isEmpty }) {
-                Text(agentRelativeDate(started)).font(.jb(11)).foregroundStyle(JB.ink3)
-            }
-            if current.isLive, let progress = current.progress, !progress.isEmpty, current.kind != .coding {
-                Text(progress).font(.jbSubheadline).foregroundStyle(JB.ink2)
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-}
-
-private func statusLabel(_ agent: JBAgentRecord) -> String {
-    if agent.cancelRequested == true && agent.isLive { return "Stopping" }
-    switch agent.status ?? "" {
-    case "done", "completed": return "Done"
-    case "failed", "error": return "Failed"
-    case "cancelled": return "Stopped"
-    case "queued": return "Queued"
-    case "running", "working": return "Running"
-    case "waiting": return "Needs you"
-    case "stale": return "Went quiet"
-    default: return (agent.status ?? "Unknown").capitalized
-    }
-}
-
-private func statusColor(_ agent: JBAgentRecord) -> Color {
-    if agent.failed { return JB.danger }
-    if agent.isLive { return agent.status == "queued" ? JB.ink3 : agent.status == "waiting" ? JB.warn : JB.live }
-    return JB.ink3
-}
-
-private func agentRelativeDate(_ value: String) -> String {
-    let iso = ISO8601DateFormatter()
-    iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-    var date = iso.date(from: value)
-    if date == nil {
-        iso.formatOptions = [.withInternetDateTime]
-        date = iso.date(from: value)
-    }
-    if date == nil {
-        let fallback = DateFormatter()
-        fallback.locale = Locale(identifier: "en_US_POSIX")
-        fallback.timeZone = .current
-        fallback.dateFormat = "yyyy-MM-dd HH:mm:ss"
-        date = fallback.date(from: value.replacingOccurrences(of: "T", with: " "))
-    }
-    guard let date else { return String(value.prefix(16)).replacingOccurrences(of: "T", with: " ") }
-    return date.formatted(.relative(presentation: .named))
 }

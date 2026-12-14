@@ -206,7 +206,7 @@ struct ChatLine: Identifiable, Codable {
             mainConnectionIssue = nil
             error = nil
             await select(session.id)
-            await refreshModels()
+            if models.isEmpty { await refreshModels() }
         } catch {
             if case JoeBroAPIError.http(404, _) = error {
                 mainConnectionIssue = "Update the backend to enable JoeBro."
@@ -236,15 +236,22 @@ struct ChatLine: Identifiable, Codable {
         serverDefaultModelID = models.contains(where: { $0.id == id }) ? id : nil
     }
 
+    private var historyGeneration = 0
     func select(_ id: String) async {
+        historyGeneration += 1
+        let generation = historyGeneration
         selectedSessionID = id
         do {
             let history = try await api.history(id)
-            guard selectedSessionID == id else { return }
+            guard selectedSessionID == id, generation == historyGeneration else { return }
             let previousLines = lines
+            var identities: [Int: UUID] = [:]
+            for line in previousLines {
+                if let key = line.serverID { identities[key] = line.id }
+            }
             lines = history.history.map { message in
                 // Resume polling must retain identity for already displayed rows.
-                let existingID = previousLines.first { $0.serverID != nil && $0.serverID == message.databaseID }?.id
+                let existingID = message.databaseID.flatMap { identities[$0] }
                 var line = ChatLine(role: message.role, text: message.content, id: existingID ?? UUID())
                 line.serverID = message.databaseID
                 line.thinking = message.metadata?["thinking"]?.stringValue ?? ""
@@ -465,13 +472,14 @@ struct ChatLine: Identifiable, Codable {
         } else {
             creatingSession = true
             Task {
-                await createSessionForTurn()
+                if isMainJoeBro { await loadMainJoeBro() }
+                else { await createSessionForTurn() }
                 creatingSession = false
-                if let id = selectedSessionID {
+                if let id = selectedSessionID, !workingSessions.contains(id) {
                     startTurn(sessionID: id, message: message, attachments: attachments)
                 } else {
-                    draft = message
-                    pendingAttachments = attachments
+                    draft = draft.isEmpty ? message : message + "\n" + draft
+                    pendingAttachments.insert(contentsOf: attachments, at: 0)
                 }
             }
         }

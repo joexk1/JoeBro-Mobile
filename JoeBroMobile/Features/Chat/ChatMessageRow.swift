@@ -27,7 +27,6 @@ struct ChatMessageRow: View {
 
     var body: some View {
         HStack(spacing: 0) {
-            if isUser { Spacer(minLength: 44) }
             content
             if !isUser { Spacer(minLength: 16) }
         }
@@ -46,14 +45,19 @@ struct ChatMessageRow: View {
 
     @ViewBuilder private var content: some View {
         if isUser {
-            VStack(alignment: .leading, spacing: 8) {
-                messageBody
-                attachmentChips
+            // Terminal-style: your prompt is a full-width line with a › glyph and a rule, not a chat bubble.
+            HStack(alignment: .firstTextBaseline, spacing: 10) {
+                Text("›").font(.jbMono(15, .semibold)).foregroundStyle(JB.ink3)
+                VStack(alignment: .leading, spacing: 8) {
+                    messageBody
+                    attachmentChips
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 11)
-            .background(JB.raised, in: RoundedRectangle(cornerRadius: JB.rCard, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: JB.rCard, style: .continuous).strokeBorder(JB.line, lineWidth: 1))
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .background(Rectangle().fill(JB.raised))
+            .overlay(alignment: .leading) { Rectangle().fill(JB.ink3).frame(width: 2) }
         } else {
             VStack(alignment: .leading, spacing: 10) {
                 if line.streaming && line.text.isEmpty && line.thinking.isEmpty && line.toolCalls.isEmpty {

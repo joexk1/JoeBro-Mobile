@@ -19,7 +19,15 @@ enum DemoMode {
     #else
     nonisolated(unsafe) static var active = false
     static let hidesBanner = false
+    #if PERSONAL
+    /// Personal builds read the same launch options (opening a tab/thread for checks); prod reads none.
+    static func option(_ name: String) -> String? {
+        let args = ProcessInfo.processInfo.arguments
+        return args.firstIndex(of: name).flatMap { args.indices.contains($0 + 1) ? args[$0 + 1] : nil }
+    }
+    #else
     static func option(_: String) -> String? { nil }
+    #endif
     #endif
     static let host = "demo.joebro.invalid"
     static let url = URL(string: "https://\(host)")!

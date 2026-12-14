@@ -92,7 +92,7 @@ struct ProactiveRows: View {
 struct ShoppingListView: View {
     let api: JoeBroAPI
     @State private var items: [JBShoppingItem] = []
-    @State private var draft = ""
+    @SceneStorage("personal.draft") private var draft = ""  // survives tab switches
     @State private var loading = true
     @State private var error: String?
     @FocusState private var adding: Bool

@@ -86,7 +86,7 @@ struct SlashSuggestions: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            ForEach(Array(items.prefix(8).enumerated()), id: \.element.id) { index, cmd in
+            ForEach(Array(items.enumerated()), id: \.element.id) { index, cmd in
                 Button { onPick(cmd) } label: {
                     HStack(spacing: 10) {
                         if cmd.kind == .option {
@@ -104,7 +104,7 @@ struct SlashSuggestions: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(JBPressStyle())
-                if index < min(items.count, 8) - 1 { Rectangle().fill(JB.line).frame(height: 1) }
+                if index < items.count - 1 { Rectangle().fill(JB.line).frame(height: 1) }
             }
         }
         .jbFloating()

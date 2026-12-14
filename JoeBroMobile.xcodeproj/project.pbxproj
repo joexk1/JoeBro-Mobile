@@ -41,6 +41,7 @@
 		613C878D3595D00F58EA2CB4 /* JoeBroIslandViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = ABAF7D859D3F671F78A0A825 /* JoeBroIslandViews.swift */; };
 		6260052221E641BECEC00777 /* SceneStills.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 36FBE9C5D5C2B6E787183624 /* SceneStills.xcassets */; };
 		648BB3E7B6C55CEEC3E139C0 /* JBForm.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6ADEB3BD92A7C3DD2AA97808 /* JBForm.swift */; };
+		64DAAC63A06B98A52C3FD8F0 /* JoeBroLiveVoiceView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 45374CD1D017BD3DADBD314D /* JoeBroLiveVoiceView.swift */; };
 		67894F6EAFC16AF951367A84 /* NewCodingAgentSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5012B12B6530421B61657C3E /* NewCodingAgentSheet.swift */; };
 		68C2DB35BBDB58221D24AA6F /* ChatToolCallCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = 76506FA69B0EACE9E9117742 /* ChatToolCallCard.swift */; };
 		6B8A2C74277D2964AAC3EFC3 /* LocationReporter.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0CF3FCA356677F83B729A10A /* LocationReporter.swift */; };
@@ -161,6 +162,7 @@
 		41C04C8EA10F93A6C7575F78 /* SkillsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SkillsView.swift; sourceTree = "<group>"; };
 		42EEDCA7819D5BB5D50FF867 /* JoeBroActivityController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = JoeBroActivityController.swift; sourceTree = "<group>"; };
 		44BB9EE761BFA7F8C5A8AFB5 /* JoeBroActivityAttributes.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = JoeBroActivityAttributes.swift; sourceTree = "<group>"; };
+		45374CD1D017BD3DADBD314D /* JoeBroLiveVoiceView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = JoeBroLiveVoiceView.swift; sourceTree = "<group>"; };
 		47C6618EF5290D2C993E7E7E /* DemoMode.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DemoMode.swift; sourceTree = "<group>"; };
 		4E4EBA5BF16C955B8E434E03 /* ExtrasKit.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ExtrasKit.swift; sourceTree = "<group>"; };
 		5012B12B6530421B61657C3E /* NewCodingAgentSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NewCodingAgentSheet.swift; sourceTree = "<group>"; };
@@ -322,6 +324,7 @@
 			children = (
 				758B0DBC65C2013CE8BC03A1 /* JoeBroAgentAPI.swift */,
 				AC7FAAB930CDB213B908FA6D /* JoeBroAgentView.swift */,
+				45374CD1D017BD3DADBD314D /* JoeBroLiveVoiceView.swift */,
 			);
 			path = JoeBro;
 			sourceTree = "<group>";
@@ -750,6 +753,7 @@
 				993D3CD08DD7965D3E3CFD87 /* JoeBroApprovalIntent.swift in Sources */,
 				FF20217E65654BEBF6089790 /* JoeBroDemoActivity.swift in Sources */,
 				613C878D3595D00F58EA2CB4 /* JoeBroIslandViews.swift in Sources */,
+				64DAAC63A06B98A52C3FD8F0 /* JoeBroLiveVoiceView.swift in Sources */,
 				5370A6E7F8B335C8CD79CB7D /* JoeBroMobileApp.swift in Sources */,
 				98D6CD05FF663D6011985A03 /* JoeBroModels.swift in Sources */,
 				79F73F5D022F2581061AD317 /* JoeBroTheme.swift in Sources */,

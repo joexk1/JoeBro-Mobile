@@ -198,8 +198,6 @@ struct WallpaperBackground: View {
                     Image(uiImage: wallpaper).resizable().scaledToFill()
                         .frame(width: geo.size.width, height: geo.size.height).clipped()
                         .overlay(Color.black.opacity(0.32))
-                } else {
-                    JBDitherBackdrop(palette: JBAppearance.shared.palette)
                 }
             }
             .frame(width: geo.size.width, height: geo.size.height)

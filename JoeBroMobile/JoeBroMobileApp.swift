@@ -8,14 +8,18 @@ struct JoeBroMobileApp: App {
     @UIApplicationDelegateAdaptor(JoeBroPushDelegate.self) private var pushDelegate
     @Environment(\.scenePhase) private var scenePhase
     @State private var theme = JoeBroTheme()
-    @State private var showIntro = true
-    @State private var rootMounted = false
 
+    @State private var opening = true
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var paired: Bool
     @State private var demo = DemoMode.active
     @State private var revision = 0
     @State private var inbox = PairingInbox.shared
     @State private var confirm: PairingPayload?
+    #if !PERSONAL
+    @AppStorage("jb.evolvedNoticeSeen") private var evolvedNoticeSeen = false
+    @State private var showEvolved = false
+    #endif
 
     init() {
         #if PERSONAL
@@ -32,31 +36,10 @@ struct JoeBroMobileApp: App {
                 if !paired {
                     OnboardingView(theme: theme, onPaired: { setDemo(false); revision += 1; paired = true },
                                    onDemo: { setDemo(true); revision += 1; paired = true })
-                } else if rootMounted {
+                } else {
                     RootView(theme: theme, onRepaired: { setDemo(false); revision += 1 },
                              onForgotten: { setDemo(false); revision += 1; paired = false })
                         .id(revision)
-                }
-                if showIntro {
-                    IntroView(theme: theme) {
-                        rootMounted = true
-                        Task { @MainActor in
-                            // Hold the matching wallpaper while Chats mounts,
-                            // then reveal its content without a black frame.
-                            try? await Task.sleep(for: .milliseconds(160))
-                            // Root renders under the opaque intro from launch, preloading
-                            // WebKit; hold the intro until a selected header scene has drawn.
-                            let hasScene = paired && theme.wallpaperName != "photo"
-                                && BackgroundAnimation(rawValue: UserDefaults.standard.string(forKey: "backgroundAnimation") ?? "off").map { $0 != .off } == true
-                            let deadline = Date().addingTimeInterval(4)
-                            while hasScene && !AsciiSceneReadiness.shared.ready && Date() < deadline {
-                                try? await Task.sleep(for: .milliseconds(40))
-                            }
-                            withAnimation(.easeOut(duration: 0.32)) { showIntro = false }
-                        }
-                    }
-                    .transition(.opacity)
-                    .zIndex(1)
                 }
             }
             .toggleStyle(JoeSwitchStyle())   // every switch: green when on, whatever the colour theme
@@ -65,6 +48,16 @@ struct JoeBroMobileApp: App {
                     Text("Demo mode: sample data, not connected to a Mac")
                         .font(.jbCaption2.weight(.semibold)).foregroundStyle(.black)
                         .frame(maxWidth: .infinity).padding(.vertical, 3).background(Color.yellow)
+                }
+            }
+            .overlay {
+                if opening && !reduceMotion && !demo {
+                    IntroView().allowsHitTesting(false).accessibilityHidden(true)
+                        .transition(.opacity)
+                        .task {
+                            try? await Task.sleep(for: .milliseconds(1250))
+                            withAnimation(.easeOut(duration: 0.28)) { opening = false }
+                        }
                 }
             }
             .environment(theme)
@@ -87,6 +80,27 @@ struct JoeBroMobileApp: App {
             } message: {
                 Text("This replaces the backend this phone is currently paired with.")
             }
+            #if !PERSONAL
+            .onChange(of: opening, initial: true) { _, isOpening in
+                if !isOpening && !evolvedNoticeSeen && !demo {
+                    showEvolved = true
+                }
+            }
+            .onAppear {
+                if (reduceMotion || demo) { opening = false }
+                if !opening && !evolvedNoticeSeen && !demo {
+                    showEvolved = true
+                }
+            }
+            .sheet(isPresented: $showEvolved, onDismiss: { evolvedNoticeSeen = true }) {
+                JoeBroEvolvedSheet {
+                    evolvedNoticeSeen = true
+                    showEvolved = false
+                }
+                .presentationDetents([.medium])
+                .presentationDragIndicator(.visible)
+            }
+            #endif
             .font(.jbBody)
             .tint(JB.accent)
             .task {
@@ -112,6 +126,44 @@ struct JoeBroMobileApp: App {
 
     private func setDemo(_ on: Bool) { DemoMode.active = on; demo = on }
 }
+
+#if !PERSONAL
+private struct JoeBroEvolvedSheet: View {
+    let onContinue: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("LOCAL-FIRST · UNIFIED BACKEND")
+                .font(.system(size: 11, weight: .medium, design: .monospaced))
+                .foregroundStyle(.secondary)
+            Text("JoeBro has evolved")
+                .font(.title2.weight(.semibold))
+            Text("JoeBro is local-first, and all the useful features — your personal agent, live voice, shared memory, tools, and coding-agent orchestration — have moved into one unified local backend to make the app faster, leaner, and better across Mac and iPhone.")
+                .font(.subheadline)
+                .foregroundStyle(.primary)
+            Text("Still want the previous workspace layout or the Rust desktop app? Legacy JoeBro stays available in the JoeBro-Legacy repo with the final workspace releases for macOS, iOS, and Rust.")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+            Spacer(minLength: 4)
+            VStack(spacing: 10) {
+                Button(action: onContinue) {
+                    Text("Continue")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 10)
+                }
+                .buttonStyle(.borderedProminent)
+                if let url = URL(string: "https://github.com/joexk1/JoeBro-Legacy") {
+                    Link("Legacy JoeBro (JoeBro-Legacy) ↗", destination: url)
+                        .font(.footnote.weight(.medium))
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .padding(24)
+    }
+}
+#endif
 
 
 @MainActor
